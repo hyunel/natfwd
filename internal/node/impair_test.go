@@ -1221,6 +1221,86 @@ func TestImpair_AsymmetricDualWANHubRelayAndRedundantHighSkew(t *testing.T) {
 	}
 }
 
+func TestImpair_FailedStateAutoRetryAndSingleHubRestart(t *testing.T) {
+	prevRetry := retryAfterFailure
+	retryAfterFailure = 400 * time.Millisecond
+	t.Cleanup(func() { retryAfterFailure = prevRetry })
+
+	hk, err := wire.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	startHubAt := func(binds []netip.AddrPort) (*hub.Hub, func()) {
+		h, err := hub.New(&hub.Config{
+			Binds:        binds,
+			PrivateKey:   hk,
+			MaxSessions:  128,
+			RateLimitPPS: 10000,
+			SessionTTL:   30 * time.Second,
+		}, discardLog())
+		if err != nil {
+			t.Fatal(err)
+		}
+		errc := make(chan error, 1)
+		go func() { errc <- h.Run() }()
+		var once sync.Once
+		stop := func() {
+			once.Do(func() {
+				h.Close()
+				<-errc
+			})
+		}
+		t.Cleanup(stop)
+		<-h.Ready()
+		return h, stop
+	}
+
+	h1, stopH1 := startHubAt([]netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0"), netip.MustParseAddrPort("127.0.0.1:0")})
+	hubAddrs := h1.Addrs()
+	echoAddr, stopEcho := startEchoInPkg(t)
+	defer stopEcho()
+
+	// 1. Block 100% of direct punches from the very start while Hub signaling succeeds ->
+	// both peers must exhaust punching/probing and enter StateFailed ("failed").
+	impair := newNetImpairment(hubAddrs...)
+	impair.Set(0, linkProfile{Down: true})
+
+	tuning := Tuning{Batch: 16, Readers: 1, RcvBuf: 1 << 20, SndBuf: 1 << 20, Keepalive: 250 * time.Millisecond, PunchTimeout: 450 * time.Millisecond}
+	paths := []PathConfig{{Transport: wire.TransportUDP, Obfs: wire.ObfsConfig{Mode: wire.ObfsSTUN}, Weight: 1}}
+
+	nA, nB, listenA := startImpairedPair(t, []hub.Target{{Addrs: hubAddrs, PubKey: hk.Public()}},
+		paths, paths, wire.ScheduleFailover, 1, 1, tuning, echoAddr, impair)
+
+	waitUntil(t, 5*time.Second, "both peers exhaust punches and enter failed state", func() bool {
+		return nA.Snapshot().Peers[0].State == "failed" && nB.Snapshot().Peers[0].State == "failed"
+	})
+
+	// Unblock peer traffic -> scheduled retryAfterFailure must automatically recover from StateFailed!
+	impair.Set(0, linkProfile{Down: false})
+	waitUntil(t, 6*time.Second, "automatic retry recovers from failed state to established", func() bool {
+		return nA.Snapshot().Peers[0].State == "established" && nB.Snapshot().Peers[0].State == "established"
+	})
+	sendEchoAndVerify(t, listenA, 15)
+
+	// 2. Crash the ONLY Hub AND sever the P2P link until session drops; then restart a brand-new Hub
+	// with an empty registry on the exact same addresses and verify automatic re-registration & reconnect!
+	stopH1()
+	impair.Set(0, linkProfile{Down: true})
+	waitUntil(t, 5*time.Second, "session drops while single Hub is offline", func() bool {
+		return nA.Snapshot().Peers[0].State != "established" && nB.Snapshot().Peers[0].State != "established"
+	})
+
+	h2, _ := startHubAt(hubAddrs)
+	impair.Set(0, linkProfile{Down: false})
+
+	waitUntil(t, 8*time.Second, "nodes re-register on restarted Hub and re-establish session", func() bool {
+		return h2.Snapshot().Registered == 2 &&
+			nA.Snapshot().Peers[0].State == "established" &&
+			nB.Snapshot().Peers[0].State == "established"
+	})
+	sendEchoAndVerify(t, listenA, 15)
+}
+
 type conditionalRxDropConn struct {
 	transport.Conn
 	drop *atomic.Bool

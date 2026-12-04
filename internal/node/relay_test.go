@@ -189,6 +189,86 @@ func TestStaticPublicIP_ZeroHubDirectAndPeerRelay(t *testing.T) {
 		})
 	}
 
+	t.Run("delayed-start-and-server-reboot", func(t *testing.T) {
+		for _, serverIsController := range []bool{false, true} {
+			roleName := "client-controller"
+			if serverIsController {
+				roleName = "server-controller"
+			}
+			t.Run(roleName, func(t *testing.T) {
+				kCli, _ := wire.GenerateKey()
+				kSrv, _ := wire.GenerateKey()
+				if (kSrv.Public().String() < kCli.Public().String()) != serverIsController {
+					kCli, kSrv = kSrv, kCli
+				}
+				srvAddr := freeUDPInPkg(t)
+				fastTuning := Tuning{Batch: 16, Readers: 1, RcvBuf: 1 << 20, SndBuf: 1 << 20, Keepalive: 250 * time.Millisecond, PunchTimeout: 700 * time.Millisecond}
+				udpSTUN := []PathConfig{{Transport: wire.TransportUDP, Obfs: wire.ObfsConfig{Mode: wire.ObfsSTUN}, Weight: 1}}
+
+				// Start NATted client FIRST while static-srv is completely offline!
+				listenCli := freeUDPInPkg(t)
+				nCli := startMatrixNode(t, &Config{
+					Name: "nat-cli", PrivateKey: kCli, WANBinds: bind, Tuning: fastTuning,
+					Peers: []PeerConfig{{
+						Name: "static-srv", PubKey: kSrv.Public(), Endpoints: []netip.AddrPort{srvAddr},
+						Paths:    udpSTUN,
+						Forwards: []ForwardConfig{{Name: "echo", Listen: listenCli, Target: echoAddr}},
+						Allow:    tunnel.AllowAny(),
+					}},
+				}, nil)
+
+				time.Sleep(450 * time.Millisecond)
+
+				startSrv := func() (*Node, func()) {
+					n, err := New(&Config{
+						Name: "static-srv", PrivateKey: kSrv, WANBinds: []netip.AddrPort{srvAddr}, Tuning: fastTuning,
+						Peers: []PeerConfig{{Name: "nat-cli", PubKey: kCli.Public(), Paths: udpSTUN, Allow: tunnel.AllowAny()}},
+					}, discardLog())
+					if err != nil {
+						t.Fatal(err)
+					}
+					errc := make(chan error, 1)
+					go func() { errc <- n.Run() }()
+					var once sync.Once
+					stop := func() {
+						once.Do(func() {
+							n.Close()
+							<-errc
+						})
+					}
+					t.Cleanup(stop)
+					<-n.Ready()
+					return n, stop
+				}
+
+				// 1. Late boot of static-IP server -> must establish automatically without any Hub.
+				nSrv1, stopSrv1 := startSrv()
+				waitUntil(t, 6*time.Second, "established after late static-srv startup", func() bool {
+					psC, okC := peerStatusByName(nCli.Snapshot(), "static-srv")
+					psS, okS := peerStatusByName(nSrv1.Snapshot(), "nat-cli")
+					return okC && okS && psC.State == "established" && psS.State == "established"
+				})
+				sendEchoAndVerify(t, listenCli, 15)
+
+				// 2. Reboot static-IP server (wipes learned client NAT endpoint & rotates SessionID) ->
+				// client detects silence timeout, re-signals static endpoint, and reconnects cleanly!
+				stopSrv1()
+				waitUntil(t, 5*time.Second, "client detects static-srv outage", func() bool {
+					psC, okC := peerStatusByName(nCli.Snapshot(), "static-srv")
+					return okC && psC.State != "established"
+				})
+
+				nSrv2, _ := startSrv()
+				waitUntil(t, 8*time.Second, "re-established after static-srv reboot", func() bool {
+					psC, okC := peerStatusByName(nCli.Snapshot(), "static-srv")
+					psS, okS := peerStatusByName(nSrv2.Snapshot(), "nat-cli")
+					return okC && okS && psC.State == "established" && psS.State == "established"
+				})
+				sendEchoAndVerify(t, listenCli, 15)
+			})
+		}
+	})
+
 	t.Run("zero-hub-tcp-tls-and-3node-peer-relay", func(t *testing.T) {
 		mat := newPeerMatrix()
 		mat.Block("nat-a", "nat-c") // A and C are behind incompatible Symmetric NATs and have NO Hub!

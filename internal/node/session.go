@@ -50,7 +50,6 @@ func (s State) String() string {
 
 const (
 	offerInterval        = 2 * time.Second
-	retryAfterFailure    = 30 * time.Second
 	punchBurst           = 5
 	punchSpacing         = 50 * time.Millisecond
 	punchRetry           = 250 * time.Millisecond
@@ -59,6 +58,7 @@ const (
 )
 
 var (
+	retryAfterFailure    = 30 * time.Second
 	udpRecoveryInterval  = 10 * time.Second
 	relayUpgradeInterval = 2 * time.Second
 )
@@ -512,7 +512,8 @@ func (s *Session) tick(now time.Time) {
 	case StateEstablished, StateRecovering:
 		s.tickEstablished(now)
 	case StateFailed:
-		if !s.failedAt.IsZero() && !now.Before(s.failedAt.Add(retryAfterFailure)) {
+		retryWait := min(retryAfterFailure, max(2*s.node.cfg.Tuning.Keepalive, 2*time.Second))
+		if !s.failedAt.IsZero() && !now.Before(s.failedAt.Add(retryWait)) {
 			s.log.Info("retrying after failure", "previous", s.Failure())
 			if err := s.beginSession(now); err != nil {
 				s.fail(now, err.Error())

@@ -234,7 +234,7 @@ func (c *Client) Tick(
 				expired = append(expired, tr)
 			}
 		}
-		if h.registered && now.Sub(h.lastReply) > 3*keepalive {
+		if h.registered && now.Sub(h.lastReply) > keepalive+keepalive/2 {
 			h.registered = false
 		}
 		var body wire.Body = &wire.Keepalive{}
