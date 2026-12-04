@@ -140,22 +140,16 @@ func (p *Pipe) PickTCPPath(flowID uint32) (wire.PathKey, bool) {
 
 func (p *Pipe) FormatTCPHeader(dst []byte, channel, op byte, streamID uint32) int {
 	dst[0] = channel
-	off := 1
-	if plan := p.tracker.Plan(); plan != nil && plan.Mode == wire.ScheduleRedundant {
-		binary.BigEndian.PutUint16(dst[1:3], uint16(p.txSeq.Add(1)))
-		off = 3
-	}
-	dst[off] = op
-	binary.BigEndian.PutUint32(dst[off+1:off+5], streamID)
-	return off + 5
+	dst[1] = op
+	binary.BigEndian.PutUint32(dst[2:6], streamID)
+	return 1 + tcpStreamHeaderSize
 }
 
 func (p *Pipe) SendTCPPayloads(path wire.PathKey, payloads [][]byte) error {
 	if len(payloads) == 0 {
 		return nil
 	}
-	plan := p.tracker.Plan()
-	if plan == nil || path.Transport != wire.TransportTCP || !plan.AllowsData(path) {
+	if path.Transport != wire.TransportTCP {
 		return ErrNoActivePath
 	}
 	if err := p.sink.WriteTCP(path, payloads); err != nil {
@@ -209,6 +203,16 @@ func (p *Pipe) RoutePacket(path wire.PathKey, pkt []byte, stages *StageSet, now 
 	}
 	ch := pkt[0]
 	body := pkt[1:]
+	rt := p.routes.Load()
+	if rt != nil {
+		if tfwd := rt.tcp[ch]; tfwd != nil {
+			if path.Transport != wire.TransportTCP {
+				return false
+			}
+			tfwd.DeliverPacket(path, body)
+			return true
+		}
+	}
 
 	if p.expectsRedundantSeq() {
 		if len(body) < RedundantSeqSize {
@@ -231,15 +235,13 @@ func (p *Pipe) RoutePacket(path wire.PathKey, pkt []byte, stages *StageSet, now 
 		return true
 	}
 
-	if rt := p.routes.Load(); rt != nil {
+	if rt != nil {
 		if fwd := rt.udp[ch]; fwd != nil {
 			if stages != nil {
 				stages.Push(fwd, body)
 			} else {
 				fwd.Deliver([][]byte{body}, now)
 			}
-		} else if tfwd := rt.tcp[ch]; tfwd != nil && path.Transport == wire.TransportTCP {
-			tfwd.DeliverPacket(path, body)
 		}
 	}
 	return true

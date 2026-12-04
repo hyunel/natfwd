@@ -284,12 +284,12 @@ func (t *Tracker) BuildChecklist(
 	}
 	seen := make(map[wire.PathKey]struct{}, len(locals)*len(remotes))
 	out := make([]CandidatePair, 0, len(locals)*len(remotes))
-	for _, c := range remotes {
+	for ri, c := range remotes {
 		c = c.Normalize()
 		if c.Transport != transport || !c.Valid() {
 			continue
 		}
-		rPref := t.candidatePriority(transport, c.Origin, 0)
+		rPref := t.candidatePriority(transport, c.Origin, ri)
 		for li, local := range locals {
 			if !local.IsValid() || (reaches != nil && !reaches(local.Addr(), c.Endpoint.Addr())) {
 				continue

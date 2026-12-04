@@ -588,7 +588,11 @@ func (t *Tracker) TickMaintenance(now time.Time, keepalive, recoveryTimeout time
 		for token, pend := range t.pending {
 			timeout := maxProbeTimeout
 			if r := t.paths[pend.probe.Path]; r != nil && r.srtt > 0 {
-				timeout = clampDuration(4*r.srtt, minProbeTimeout, maxProbeTimeout)
+				floor := minProbeTimeout
+				if pend.probe.Path.Transport == wire.TransportTCP {
+					floor = min(max(2*keepalive, 1500*time.Millisecond), maxProbeTimeout)
+				}
+				timeout = clampDuration(4*r.srtt, floor, maxProbeTimeout)
 			}
 			if now.Sub(pend.sentAt) >= timeout {
 				delete(t.pending, token)
@@ -824,6 +828,14 @@ func (t *Tracker) HasValidatedTransport(tr wire.Transport) bool {
 		}
 	}
 	return false
+}
+
+func (t *Tracker) IsPathUsable(path wire.PathKey) bool {
+	path = path.Normalize()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.paths[path]
+	return r != nil && r.usable()
 }
 
 func (t *Tracker) isMultiActiveMode() bool {

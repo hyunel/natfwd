@@ -463,6 +463,9 @@ func (s *Session) beginProbing(now time.Time) {
 	s.nextProbe = time.Time{}
 	s.setState(StateProbing)
 	s.log.Info("candidates exhausted, predicting ports", "guesses", len(s.predictions))
+	if s.node.mux.tcp != nil {
+		s.node.mux.tcp.dialCandidates(s, s.predictions)
+	}
 	s.fireProbes(now)
 }
 

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hyunel/natfwd/internal/p2p"
 	"github.com/hyunel/natfwd/internal/transport"
 	"github.com/hyunel/natfwd/internal/tunnel"
 	"github.com/hyunel/natfwd/internal/wire"
@@ -136,7 +137,7 @@ func newTCPPool(node *Node, binds []netip.AddrPort) (*tcpPool, error) {
 		listeners:    listeners,
 		attempts:     make(map[*Session]*tcpAttempt),
 		conns:        make(map[*Session]map[wire.PathKey]*tcpPeerConn),
-		dialSlots:    make(chan struct{}, 32),
+		dialSlots:    make(chan struct{}, maxTCPDialTargetsPerAttempt),
 		pendingSlots: make(chan struct{}, maxTCPPendingConnections),
 	}, nil
 }
@@ -238,13 +239,13 @@ func (t *tcpPool) startAttemptLocked(session *Session) *tcpAttempt {
 	return att
 }
 
-// upgradeCandidates initiates or extends background TCP dialing without aborting in-flight dials or handshakes.
+// upgradeCandidates initiates or extends background TCP dialing for missing TCP paths without disturbing established ones.
 func (t *tcpPool) upgradeCandidates(session *Session, candidates []wire.Candidate) int {
-	inFlightPeer := false
+	inFlightHandshake := false
 	t.peers.Range(func(key, _ any) bool {
 		peer := key.(*tcpPeerConn)
-		if peer.expected == session || peer.session.Load() == session {
-			inFlightPeer = true
+		if peer.session.Load() == nil && peer.expected == session {
+			inFlightHandshake = true
 			return false
 		}
 		return true
@@ -252,7 +253,7 @@ func (t *tcpPool) upgradeCandidates(session *Session, candidates []wire.Candidat
 
 	t.mu.Lock()
 	att := t.attempts[session]
-	if (att == nil || att.ctx.Err() != nil || att.activeDials.Load() == 0) && !inFlightPeer {
+	if (att == nil || att.ctx.Err() != nil || att.activeDials.Load() == 0) && !inFlightHandshake {
 		att = t.startAttemptLocked(session)
 	}
 	t.mu.Unlock()
@@ -267,33 +268,44 @@ func (t *tcpPool) dialCandidates(session *Session, candidates []wire.Candidate) 
 		t.mu.Unlock()
 		return 0
 	}
+	var pairs []p2p.CandidatePair
 	var paths []wire.PathKey
+	existing := t.conns[session]
 	for _, pair := range checklist {
 		if len(attempt.seen) >= maxTCPDialTargetsPerAttempt {
 			break
+		}
+		norm := pair.Path.Normalize()
+		if existing != nil && existing[norm] != nil && session.tracker.IsPathUsable(norm) {
+			continue
 		}
 		if attempt.seen[pair.Path] {
 			continue
 		}
 		attempt.seen[pair.Path] = true
+		pairs = append(pairs, pair)
 		paths = append(paths, pair.Path)
 	}
 	t.mu.Unlock()
 
-	for _, path := range paths {
-		local, remote := path.Local, path.Remote
+	for _, pair := range pairs {
+		local, remote := pair.Path.Local, pair.Path.Remote
+		predicted := pair.Origin == wire.OriginPredicted
 		attempt.activeDials.Add(1)
 		t.wg.Go(func() {
 			defer attempt.activeDials.Add(-1)
-			t.dialCandidate(session, attempt, local, remote)
+			t.dialCandidate(session, attempt, local, remote, predicted)
 		})
 	}
 	session.tracker.RecordAttempts(paths)
 	return len(paths)
 }
 
-func (t *tcpPool) dialCandidate(session *Session, attempt *tcpAttempt, local, remote netip.AddrPort) {
+func (t *tcpPool) dialCandidate(session *Session, attempt *tcpAttempt, local, remote netip.AddrPort, predicted bool) {
 	deadline := boundedDouble(t.node.cfg.Tuning.PunchTimeout, 6*time.Second, 30*time.Second)
+	if predicted {
+		deadline = min(deadline, 1500*time.Millisecond)
+	}
 	ctx, cancel := context.WithTimeout(attempt.ctx, deadline)
 	defer cancel()
 
@@ -304,16 +316,16 @@ func (t *tcpPool) dialCandidate(session *Session, attempt *tcpAttempt, local, re
 		case <-ctx.Done():
 			return
 		}
-		dialTimeout := min(max(750*time.Millisecond, t.node.cfg.Tuning.PunchTimeout), 3*time.Second)
-		dialCtx, stopDial := context.WithTimeout(ctx, dialTimeout)
 		opt := t.opt
 		opt.StreamClient = wire.TCPClient(attempt.obfs, session.node.key.Public(), session.peer.PubKey)
-		conn, err := transport.DialTCP(dialCtx, local, remote, opt)
-		stopDial()
+		conn, err := transport.DialTCP(ctx, local, remote, opt)
 		<-t.dialSlots
 
 		if err == nil {
 			t.handleDialedConn(ctx, session, attempt, remote, conn)
+			return
+		}
+		if predicted || ctx.Err() != nil {
 			return
 		}
 
@@ -413,7 +425,7 @@ func (t *tcpPool) servePeer(peer *tcpPeerConn) {
 		now := time.Now()
 		rxData := 0
 		session := peer.session.Load()
-		allowsData := session != nil && session.tracker.Plan().AllowsData(peer.path)
+		allowsData := session != nil && peer.sid == session.sid && session.tracker.Allows(wire.TransportTCP)
 
 		for i := range n {
 			payload := packets[i].Payload
@@ -441,7 +453,7 @@ func (t *tcpPool) servePeer(peer *tcpPeerConn) {
 				releasePending()
 				_ = peer.conn.SetReadDeadline(time.Time{})
 				session = peer.session.Load()
-				allowsData = session != nil && session.tracker.Plan().AllowsData(peer.path)
+				allowsData = session != nil && peer.sid == session.sid && session.tracker.Allows(wire.TransportTCP)
 				continue
 			}
 
@@ -632,7 +644,7 @@ func (n *Node) handleTCPEvent(event tcpEvent, now time.Time) {
 	if res == tcpFrameReject {
 		event.peer.conn.Close()
 	} else if res == tcpFrameData {
-		if s := event.peer.session.Load(); s != nil && s.tracker.Plan().AllowsData(event.peer.path) {
+		if s := event.peer.session.Load(); s != nil && event.peer.sid == s.sid && s.tracker.Allows(wire.TransportTCP) {
 			s.pipe.DeliverOne(event.peer.path, event.raw, now)
 		}
 	}

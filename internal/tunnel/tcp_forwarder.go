@@ -24,7 +24,7 @@ const (
 
 	tcpStreamHeaderSize = 5                // op(1) + streamID(4)
 	tcpWindowBodySize   = 9                // op(1) + streamID(4) + delta(4)
-	tcpMaxFrameHeader   = 1 + RedundantSeqSize + tcpStreamHeaderSize
+	tcpMaxFrameHeader   = 1 + tcpStreamHeaderSize
 	tcpMaxChunk         = MaxDatagram - 16 // 2032B: fits comfortably within MaxDatagram (2048B)
 	tcpStreamWindow     = 256 << 10        // 256 KiB per-stream flow-control credit
 	tcpDialTimeout      = 5 * time.Second

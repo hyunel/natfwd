@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/hyunel/natfwd/internal/p2p"
+	"github.com/hyunel/natfwd/internal/transport"
 	"github.com/hyunel/natfwd/internal/tunnel"
 	"github.com/hyunel/natfwd/internal/wire"
 )
@@ -566,9 +567,13 @@ func (s *Session) tickEstablished(now time.Time) {
 			s.tracker.RecordAttempts(sent)
 			attempted = true
 		}
-		if (ok && curPath.Transport == wire.TransportRelay || s.needsTCPPath()) &&
-			s.tracker.Allows(wire.TransportTCP) && !s.tracker.HasValidatedTransport(wire.TransportTCP) && s.node.mux.tcp != nil {
-			s.node.mux.tcp.upgradeCandidates(s, s.remoteCandidates)
+		if s.node.mux.tcp != nil && s.tracker.Allows(wire.TransportTCP) &&
+			((ok && curPath.Transport == wire.TransportRelay && !s.tracker.HasValidatedTransport(wire.TransportTCP)) || s.needsTCPPath()) {
+			cands := s.remoteCandidates
+			if len(s.predictions) > 0 {
+				cands = append(slices.Clone(s.remoteCandidates), s.predictions...)
+			}
+			s.node.mux.tcp.upgradeCandidates(s, cands)
 			attempted = true
 		}
 		if attempted {
@@ -591,10 +596,7 @@ func (s *Session) tickEstablished(now time.Time) {
 	}
 }
 
-func (s *Session) needsTCPPath() bool {
-	if !s.tracker.Allows(wire.TransportTCP) || s.tracker.HasValidatedTransport(wire.TransportTCP) {
-		return false
-	}
+func (s *Session) hasTCPForwards() bool {
 	for _, r := range s.wants {
 		if r.EffectiveProto() == wire.TransportTCP {
 			return true
@@ -602,6 +604,43 @@ func (s *Session) needsTCPPath() bool {
 	}
 	for _, r := range s.peerWants {
 		if r.EffectiveProto() == wire.TransportTCP {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) needsTCPPath() bool {
+	if !s.tracker.Allows(wire.TransportTCP) || s.node.mux.tcp == nil || !s.hasTCPForwards() {
+		return false
+	}
+	if !s.tracker.HasValidatedTransport(wire.TransportTCP) {
+		return true
+	}
+	if len(s.node.mux.tcp.binds) <= 1 {
+		return false
+	}
+	snaps := s.tracker.SnapshotPaths()
+	for _, b := range s.node.mux.tcp.binds {
+		reachesRemote := false
+		for _, rc := range s.remoteCandidates {
+			if rc.Transport == wire.TransportTCP && transport.Reaches(b.Addr(), rc.Endpoint.Addr()) {
+				reachesRemote = true
+				break
+			}
+		}
+		if !reachesRemote {
+			continue
+		}
+		hasBind := false
+		for _, ps := range snaps {
+			if ps.Path.Transport == wire.TransportTCP && ps.Path.Local == b &&
+				(ps.State == p2p.PathActive || ps.State == p2p.PathStandby) {
+				hasBind = true
+				break
+			}
+		}
+		if !hasBind {
 			return true
 		}
 	}
