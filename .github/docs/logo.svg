@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <!-- Left NAT barrier gradient (cool slate-indigo) -->
+    <linearGradient id="plateLeft" x1="72" y1="42" x2="122" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6B8EC2"/>
+      <stop offset="100%" stop-color="#4A6FA5"/>
+    </linearGradient>
+
+    <!-- Right NAT barrier gradient (vibrant royal cobalt) -->
+    <linearGradient id="plateRight" x1="134" y1="42" x2="184" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+
+    <!-- Twin-strand multipath beam gradient (emerald -> teal -> sky cyan) -->
+    <linearGradient id="beamGrad" x1="44" y1="128" x2="212" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="50%" stop-color="#14B8A6"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+
+    <!-- Clip regions for right-rim 3D occlusion so beams enter front-left and exit behind right rim -->
+    <clipPath id="occludeLeftRim">
+      <rect x="106" y="34" width="20" height="190"/>
+    </clipPath>
+    <clipPath id="occludeRightRim">
+      <rect x="164" y="34" width="20" height="190"/>
+    </clipPath>
+
+    <!-- Reusable isometric plate geometries with punched elliptical apertures (evenodd) -->
+    <path id="geomPlateLeft" fill-rule="evenodd" clip-rule="evenodd"
+      d="M 74 79.5
+         Q 74 72.5 80 68.8
+         L 112 49.2
+         Q 120 44.3 120 53.7
+         L 120 176.5
+         Q 120 183.5 114 187.2
+         L 82 206.8
+         Q 74 211.7 74 202.3
+         Z
+         M 97 105
+         A 15.5 23 0 1 0 97 151
+         A 15.5 23 0 1 0 97 105 Z"/>
+
+    <path id="geomPlateRight" fill-rule="evenodd" clip-rule="evenodd"
+      d="M 136 79.5
+         Q 136 72.5 142 68.8
+         L 174 49.2
+         Q 182 44.3 182 53.7
+         L 182 176.5
+         Q 182 183.5 176 187.2
+         L 144 206.8
+         Q 136 211.7 136 202.3
+         Z
+         M 159 105
+         A 15.5 23 0 1 0 159 151
+         A 15.5 23 0 1 0 159 105 Z"/>
+  </defs>
+
+  <!-- 1. Base NAT barrier plates -->
+  <use href="#geomPlateLeft" fill="url(#plateLeft)"/>
+  <use href="#geomPlateRight" fill="url(#plateRight)"/>
+
+  <!-- 2. Twin-strand bidirectional beam + split chevron arrowheads -->
+  <g fill="url(#beamGrad)">
+    <!-- Upper data strand -->
+    <polygon points="57,124.5 64,117.5 192,117.5 199,124.5"/>
+    <!-- Lower data strand -->
+    <polygon points="57,131.5 199,131.5 192,138.5 64,138.5"/>
+
+    <!-- Left split chevron (<) -->
+    <polygon points="44,124.5 58,110.5 66.5,110.5 52.5,124.5"/>
+    <polygon points="44,131.5 52.5,131.5 66.5,145.5 58,145.5"/>
+
+    <!-- Right split chevron (>) -->
+    <polygon points="212,124.5 198,110.5 189.5,110.5 203.5,124.5"/>
+    <polygon points="212,131.5 203.5,131.5 189.5,145.5 198,145.5"/>
+  </g>
+
+  <!-- 3. Isometric right-rim occlusion pass (weaves beam through both apertures in 3D) -->
+  <use href="#geomPlateLeft" fill="url(#plateLeft)" clip-path="url(#occludeLeftRim)"/>
+  <use href="#geomPlateRight" fill="url(#plateRight)" clip-path="url(#occludeRightRim)"/>
+
+  <!-- 4. Peer endpoint nodes -->
+  <circle cx="22" cy="128" r="14.5" fill="#10B981"/>
+  <circle cx="234" cy="128" r="14.5" fill="#38BDF8"/>
+</svg>

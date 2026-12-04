@@ -1,0 +1,5 @@
+/natfwd
+/natfwd-*
+*.exe
+*.key
+dist/

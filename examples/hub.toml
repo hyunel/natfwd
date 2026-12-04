@@ -1,0 +1,9 @@
+[hub]
+# NATFwd opens both UDP and TCP on each address below. Permit both protocols in
+# the host firewall and cloud security group.
+bind = ["[::]:10000", "[::]:10001"]
+key_file = "/etc/natfwd/hub.key"
+
+max_sessions = 4096
+rate_limit_pps = 200
+session_ttl = "120s"

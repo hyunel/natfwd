@@ -1,0 +1,32 @@
+[node]
+name = "node-b"
+key_file = "/etc/natfwd/node.key"
+
+[wan]
+bind = "[::]:0"
+
+[[hub]]
+addrs = ["203.0.113.10:10000", "203.0.113.10:10001"]
+pubkey = "REPLACE_WITH_HUB_PUBLIC_KEY"
+
+[[peer]]
+name = "peer-hk"
+pubkey = "REPLACE_WITH_PEER_HK_PUBLIC_KEY"
+endpoints = ["198.51.100.20:4433"]
+# On peer-hk's own config, include "node-a" / "node-b" (or "peer:*") in [[peer]].allow to permit transit.
+allow = ["none"]
+
+[[peer]]
+name = "node-a"
+pubkey = "REPLACE_WITH_NODE_A_PUBLIC_KEY"
+multipath = "failover"
+paths = [
+  { transport = "udp", obfuscate = "stun", priority = 1, weight = 2 },
+  { transport = "tcp", obfuscate = "tls", host = "edge.example.com:443", priority = 2, weight = 1 },
+  { via = ["*"], priority = 3, weight = 1 },
+]
+allow = ["127.0.0.1:52820"]
+
+[tuning]
+keepalive = "15s"
+punch_timeout = "3s"

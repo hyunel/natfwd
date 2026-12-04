@@ -1,0 +1,39 @@
+[node]
+name = "node-a"
+key_file = "/etc/natfwd/node.key"
+
+[wan]
+# Use binds = ["ip1:0", "ip2:0"] for multi-NIC UDP multipath.
+bind = "[::]:0"
+
+[[hub]]
+# Optional when peers have static public endpoints = ["ip:port"].
+addrs = ["203.0.113.10:10000", "203.0.113.10:10001"]
+pubkey = "REPLACE_WITH_HUB_PUBLIC_KEY"
+
+[[peer]]
+name = "peer-hk"
+pubkey = "REPLACE_WITH_PEER_HK_PUBLIC_KEY"
+endpoints = ["198.51.100.20:4433"]
+allow = ["none"]
+
+[[peer]]
+name = "node-b"
+pubkey = "REPLACE_WITH_NODE_B_PUBLIC_KEY"
+# Multipath mode: failover | lowest-latency | per-flow | weighted | redundant
+multipath = "failover"
+# Priority tiers (1 = highest): direct UDP/TCP first, peer-hk transit as warm-standby fallback.
+paths = [
+  { transport = "udp", obfuscate = "stun", priority = 1, weight = 2 },
+  { transport = "tcp", obfuscate = "tls", host = "edge.example.com:443", priority = 2, weight = 1 },
+  { via = ["peer-hk"], priority = 3, weight = 1 },
+]
+
+  [[peer.forward]]
+  name = "primary"
+  listen = "127.0.0.1:51820"
+  target = "127.0.0.1:52820"
+
+[tuning]
+keepalive = "15s"
+punch_timeout = "3s"
