@@ -20,13 +20,17 @@ type Plan struct {
 	Mode         wire.ScheduleMode
 	Primary      wire.PathKey
 	Active       []PlanEntry
+	TCP          []PlanEntry
 	allowed      map[wire.PathKey]*pathRecord
 	weightSum    int
+	tcpWeightSum int
 	maxRedundant int
 	rr           atomic.Uint64
+	tcpRR        atomic.Uint64
 }
 
-func (p *Plan) Empty() bool { return p == nil || len(p.Active) == 0 }
+func (p *Plan) Empty() bool  { return p == nil || len(p.Active) == 0 }
+func (p *Plan) HasTCP() bool { return p != nil && len(p.TCP) > 0 }
 
 func (p *Plan) AllowsData(path wire.PathKey) bool {
 	if p == nil {
@@ -62,6 +66,35 @@ func (p *Plan) Pick(flowID uint16) (wire.PathKey, bool) {
 		return p.Active[0].Key, true
 	default:
 		return p.Active[0].Key, true
+	}
+}
+
+func (p *Plan) PickTCP(flowID uint32) (wire.PathKey, bool) {
+	if p == nil || len(p.TCP) == 0 {
+		return wire.PathKey{}, false
+	}
+	if len(p.TCP) == 1 {
+		return p.TCP[0].Key, true
+	}
+	switch p.Mode {
+	case wire.SchedulePerFlow:
+		h := (flowID * 2654435761) >> 16
+		return p.TCP[int(h)%len(p.TCP)].Key, true
+	case wire.ScheduleWeighted:
+		if p.tcpWeightSum <= 0 {
+			return p.TCP[0].Key, true
+		}
+		slot := int((p.tcpRR.Add(1) - 1) % uint64(p.tcpWeightSum))
+		acc := 0
+		for i := range p.TCP {
+			acc += p.TCP[i].Weight
+			if slot < acc {
+				return p.TCP[i].Key, true
+			}
+		}
+		return p.TCP[0].Key, true
+	default:
+		return p.TCP[0].Key, true
 	}
 }
 

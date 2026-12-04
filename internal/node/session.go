@@ -112,9 +112,9 @@ type Session struct {
 	nextSecondary   time.Time
 	nextUDPRecovery time.Time
 
-	consumers []*tunnel.Forwarder
+	consumers []tunnel.Route
 	wants     []wire.Forward
-	providers []*tunnel.Forwarder
+	providers []tunnel.Route
 	peerWants []wire.Forward
 
 	tracker *p2p.Tracker
@@ -177,11 +177,16 @@ func newSession(n *Node, peer PeerConfig) (*Session, error) {
 			return nil, fmt.Errorf("peer %s: invalid rule name %q", peer.Name, rule.Name)
 		}
 	}
-	s.consumers = make([]*tunnel.Forwarder, len(peer.Forwards))
+	s.consumers = make([]tunnel.Route, len(peer.Forwards))
 	s.wants = make([]wire.Forward, len(peer.Forwards))
 	for i, rule := range peer.Forwards {
-		s.wants[i] = wire.Forward{Name: rule.Name, Target: rule.Target}
-		s.consumers[i] = tunnel.NewForwarder(s.pipe, s.log, rule.Name, rule.Listen, byte(i))
+		proto := rule.EffectiveProto()
+		s.wants[i] = wire.Forward{Name: rule.Name, Proto: proto, Target: rule.Target}
+		if proto == wire.TransportTCP {
+			s.consumers[i] = tunnel.NewTCPForwarder(s.pipe, s.log, rule.Name, rule.Listen, byte(i))
+		} else {
+			s.consumers[i] = tunnel.NewForwarder(s.pipe, s.log, rule.Name, rule.Listen, byte(i))
+		}
 	}
 	return s, nil
 }
@@ -351,7 +356,12 @@ func (s *Session) seal(dst []byte, sid wire.SessionID, body wire.Body) ([]byte, 
 func (s *Session) applyPeerWants(reqs []wire.Forward) {
 	permitted := make([]bool, len(reqs))
 	for i, r := range reqs {
-		if permitted[i] = s.peer.Allow.Permits(r.Target); !permitted[i] {
+		proto := r.EffectiveProto()
+		if proto == wire.TransportTCP && !s.tracker.Allows(wire.TransportTCP) {
+			s.refuseReason(fmt.Sprintf("rule %q: tcp forwarding is not enabled on peer %s", r.Name, s.peer.Name))
+			continue
+		}
+		if permitted[i] = s.peer.Allow.PermitsProto(proto, r.Target); !permitted[i] {
 			s.refuse(r)
 		}
 	}
@@ -364,31 +374,40 @@ func (s *Session) applyPeerWants(reqs []wire.Forward) {
 		}
 	}
 	s.peerWants = slices.Clone(reqs)
-	s.providers = make([]*tunnel.Forwarder, len(reqs))
+	s.providers = make([]tunnel.Route, len(reqs))
 	for i, r := range reqs {
 		if permitted[i] {
-			s.providers[i] = tunnel.NewForwarder(s.pipe, s.log, r.Name, r.Target, tunnel.ChanPeerOwned|byte(i))
+			ch := tunnel.ChanPeerOwned | byte(i)
+			if r.EffectiveProto() == wire.TransportTCP {
+				s.providers[i] = tunnel.NewTCPForwarder(s.pipe, s.log, r.Name, r.Target, ch)
+				_ = s.providers[i].Start()
+			} else {
+				s.providers[i] = tunnel.NewForwarder(s.pipe, s.log, r.Name, r.Target, ch)
+			}
 		}
 	}
 	s.publishRoutes()
 	for i, r := range reqs {
 		if !permitted[i] {
-			s.log.Warn("refused peer rule", "rule", r.Name, "target", r.Target)
+			s.log.Warn("refused peer rule", "rule", r.Name, "proto", r.EffectiveProto(), "target", r.Target)
 		} else {
-			s.log.Info("providing peer rule", "rule", r.Name, "target", r.Target)
+			s.log.Info("providing peer rule", "rule", r.Name, "proto", r.EffectiveProto(), "target", r.Target)
 		}
 	}
 }
 
 func (s *Session) publishRoutes() {
-	all := make([]*tunnel.Forwarder, 0, len(s.consumers)+len(s.providers))
+	all := make([]tunnel.Route, 0, len(s.consumers)+len(s.providers))
 	all = append(all, s.consumers...)
 	all = append(all, s.providers...)
 	s.pipe.SetRoutes(all)
 }
 
 func (s *Session) refuse(r wire.Forward) {
-	reason := fmt.Sprintf("rule %q: %s is not in allow list for peer %s", r.Name, r.Target, s.peer.Name)
+	s.refuseReason(fmt.Sprintf("rule %q (%s): %s is not in allow list for peer %s", r.Name, r.EffectiveProto(), r.Target, s.peer.Name))
+}
+
+func (s *Session) refuseReason(reason string) {
 	s.node.sendViaHubs(s, &wire.Refused{Reason: reason})
 }
 
@@ -430,6 +449,7 @@ func (s *Session) resetAttempt(now time.Time) {
 	s.tracker.Reset()
 	s.rebuildPathRules()
 	s.pipe.ResetDedup()
+	s.pipe.ResetStreams()
 	s.resetLocalObfs()
 	s.setFailure("")
 	s.remoteCandidates = nil
@@ -546,7 +566,7 @@ func (s *Session) tickEstablished(now time.Time) {
 			s.tracker.RecordAttempts(sent)
 			attempted = true
 		}
-		if ok && curPath.Transport == wire.TransportRelay &&
+		if (ok && curPath.Transport == wire.TransportRelay || s.needsTCPPath()) &&
 			s.tracker.Allows(wire.TransportTCP) && !s.tracker.HasValidatedTransport(wire.TransportTCP) && s.node.mux.tcp != nil {
 			s.node.mux.tcp.upgradeCandidates(s, s.remoteCandidates)
 			attempted = true
@@ -569,4 +589,21 @@ func (s *Session) tickEstablished(now time.Time) {
 			}
 		}
 	}
+}
+
+func (s *Session) needsTCPPath() bool {
+	if !s.tracker.Allows(wire.TransportTCP) || s.tracker.HasValidatedTransport(wire.TransportTCP) {
+		return false
+	}
+	for _, r := range s.wants {
+		if r.EffectiveProto() == wire.TransportTCP {
+			return true
+		}
+	}
+	for _, r := range s.peerWants {
+		if r.EffectiveProto() == wire.TransportTCP {
+			return true
+		}
+	}
+	return false
 }

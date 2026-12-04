@@ -32,8 +32,16 @@ const (
 
 type ForwardConfig struct {
 	Name   string
+	Proto  wire.Transport // TransportUDP (default if 0) or TransportTCP
 	Listen netip.AddrPort
 	Target netip.AddrPort
+}
+
+func (f ForwardConfig) EffectiveProto() wire.Transport {
+	if f.Proto == wire.TransportTCP {
+		return wire.TransportTCP
+	}
+	return wire.TransportUDP
 }
 
 type PathConfig struct {
@@ -132,6 +140,7 @@ type rawPeer struct {
 	Paths          []rawPath `toml:"paths"`
 	Forward        []struct {
 		Name   string `toml:"name"`
+		Proto  string `toml:"proto"`
 		Listen string `toml:"listen"`
 		Target string `toml:"target"`
 	} `toml:"forward"`
@@ -273,7 +282,7 @@ func resolveNode(raw *rawNodeFile) (*Config, error) {
 
 	seenPeer := map[wire.PublicKey]bool{}
 	seenPeerName := map[string]wire.KeyID{}
-	seenListen := map[netip.AddrPort]bool{}
+	seenListen := map[listenSlot]bool{}
 	peerByID := map[wire.KeyID]bool{}
 	for i, p := range raw.Peer {
 		peer, err := resolvePeer(i, p, n.WANBinds, seenListen)
@@ -480,7 +489,12 @@ func resolveEndpoints(raw []string) ([]netip.AddrPort, error) {
 	return out, nil
 }
 
-func resolvePeer(i int, p rawPeer, wanBinds []netip.AddrPort, seenListen map[netip.AddrPort]bool) (*PeerConfig, error) {
+type listenSlot struct {
+	proto wire.Transport
+	addr  netip.AddrPort
+}
+
+func resolvePeer(i int, p rawPeer, wanBinds []netip.AddrPort, seenListen map[listenSlot]bool) (*PeerConfig, error) {
 	pub, err := wire.ParsePublicKey(p.PubKey)
 	if err != nil {
 		return nil, fmt.Errorf("node config: peer[%d].pubkey: %w", i, err)
@@ -518,19 +532,32 @@ func resolvePeer(i int, p rawPeer, wanBinds []netip.AddrPort, seenListen map[net
 	if len(p.Forward) > wire.MaxForwardChannels {
 		return nil, fmt.Errorf("node config: peer[%d]: at most %d forwards allowed", i, wire.MaxForwardChannels)
 	}
+	hasTCPPath := slices.ContainsFunc(peer.Paths, func(pc PathConfig) bool {
+		return pc.Transport == wire.TransportTCP
+	})
 	seenName := map[string]bool{}
 	for j, f := range p.Forward {
-		fwd := ForwardConfig{Name: f.Name}
+		proto := wire.TransportUDP
+		switch strings.ToLower(strings.TrimSpace(f.Proto)) {
+		case "", "udp":
+			proto = wire.TransportUDP
+		case "tcp":
+			proto = wire.TransportTCP
+		default:
+			return nil, fmt.Errorf("node config: peer[%d].forward[%d].proto: %q is not udp or tcp", i, j, f.Proto)
+		}
+		fwd := ForwardConfig{Name: f.Name, Proto: proto}
 		if f.Listen == "" || f.Target == "" {
 			return nil, fmt.Errorf("node config: peer[%d].forward[%d]: both listen and target are required", i, j)
 		}
 		if fwd.Listen, err = transport.ResolveAddrPort(f.Listen); err != nil {
 			return nil, fmt.Errorf("node config: peer[%d].forward[%d].listen: %w", i, j, err)
 		}
-		if fwd.Listen.Port() != 0 && seenListen[fwd.Listen] {
-			return nil, fmt.Errorf("node config: peer[%d].forward[%d].listen: duplicate address %s", i, j, fwd.Listen)
+		slot := listenSlot{proto: proto, addr: fwd.Listen}
+		if fwd.Listen.Port() != 0 && seenListen[slot] {
+			return nil, fmt.Errorf("node config: peer[%d].forward[%d].listen: duplicate %s address %s", i, j, proto, fwd.Listen)
 		}
-		seenListen[fwd.Listen] = true
+		seenListen[slot] = true
 		if fwd.Target, err = transport.ResolveAddrPort(f.Target); err != nil {
 			return nil, fmt.Errorf("node config: peer[%d].forward[%d].target: %w", i, j, err)
 		}
@@ -546,13 +573,16 @@ func resolvePeer(i int, p rawPeer, wanBinds []netip.AddrPort, seenListen map[net
 		if seenName[fwd.Name] {
 			return nil, fmt.Errorf("node config: peer[%d].forward[%d]: duplicate rule name %q", i, j, fwd.Name)
 		}
+		if proto == wire.TransportTCP && !hasTCPPath {
+			return nil, fmt.Errorf("node config: peer[%d].forward[%d]: tcp rule %q requires a tcp path in paths", i, j, fwd.Name)
+		}
 		seenName[fwd.Name] = true
 		peer.Forwards = append(peer.Forwards, fwd)
 	}
 	// Ensure static Exchange header + Paths (including HTTP/TLS host) + Forwards leaves room inside a 1400B relayed frame.
 	wireFwds := make([]wire.Forward, len(peer.Forwards))
 	for j, fwd := range peer.Forwards {
-		wireFwds[j] = wire.Forward{Name: fwd.Name, Target: fwd.Target}
+		wireFwds[j] = wire.Forward{Name: fwd.Name, Proto: fwd.EffectiveProto(), Target: fwd.Target}
 	}
 	if wire.ExchangeStaticOverhead(buildWireProfiles(peer.Paths), wireFwds) > wire.MaxExchangePayload-32 {
 		return nil, fmt.Errorf("node config: peer[%d]: forward rules exceed signaling packet MTU budget", i)

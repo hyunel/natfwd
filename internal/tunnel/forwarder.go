@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hyunel/natfwd/internal/transport"
+	"github.com/hyunel/natfwd/internal/wire"
 )
 
 // Forwarder bridges a local UDP port (consume or provide) with a channel on a Pipe.
@@ -44,7 +45,10 @@ func NewForwarder(pipe *Pipe, log *slog.Logger, name string, addr netip.AddrPort
 	}
 }
 
-func (f *Forwarder) provide() bool { return f.channel&ChanPeerOwned != 0 }
+func (f *Forwarder) Channel() byte               { return f.channel }
+func (f *Forwarder) OnPathDown(_ wire.PathKey)   {}
+func (f *Forwarder) ResetStreams()               {}
+func (f *Forwarder) provide() bool               { return f.channel&ChanPeerOwned != 0 }
 
 func (f *Forwarder) Start() error {
 	if f.provide() {

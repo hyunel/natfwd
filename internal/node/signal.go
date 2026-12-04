@@ -214,12 +214,12 @@ func (s *Session) onOffer(f *wire.Frame, e *wire.Exchange, now time.Time) {
 	s.setSID(f.Session)
 	s.nonce = e.Nonce
 	s.applyExchangeRelayMeta(e)
-	s.applyPeerWants(e.Forwards)
 	if err := s.negotiatePaths(e.Paths); err != nil {
 		s.sendExchange(now)
 		s.fail(now, err.Error())
 		return
 	}
+	s.applyPeerWants(e.Forwards)
 	s.remoteCandidates = s.mergeRemoteCandidates(e.Candidates)
 	s.tracker.SetKnownCandidates(s.remoteCandidates, nil)
 	s.sendExchange(now)
@@ -240,11 +240,11 @@ func (s *Session) onAnswer(f *wire.Frame, e *wire.Exchange, now time.Time) {
 		s.setFailure("")
 	}
 	s.applyExchangeRelayMeta(e)
-	s.applyPeerWants(e.Forwards)
 	if err := s.negotiatePaths(e.Paths); err != nil {
 		s.fail(now, err.Error())
 		return
 	}
+	s.applyPeerWants(e.Forwards)
 	s.remoteCandidates = s.mergeRemoteCandidates(e.Candidates)
 	s.tracker.SetKnownCandidates(s.remoteCandidates, nil)
 	s.beginPunching(now)

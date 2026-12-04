@@ -15,20 +15,29 @@ import (
 )
 
 func TestACLEdgeCases(t *testing.T) {
-	bad := []string{"", "127.0.0.1:", "[::1]:", "*:", "[127.0.0.1", "127.[0.0].1", "127.0.0.1:0", "127.0.0.1:200-100"}
+	bad := []string{"", "/tcp", "/udp", "127.0.0.1:", "[::1]:", "*:", "[127.0.0.1", "127.[0.0].1", "127.0.0.1:0", "127.0.0.1:200-100"}
 	for _, s := range bad {
 		if _, err := ParseACL([]string{s}); err == nil {
 			t.Fatalf("expected error for invalid allow %q", s)
 		}
 	}
-	acl, err := ParseACL([]string{"[::ffff:10.0.0.0]/104:53,8000-8010"})
+	acl, err := ParseACL([]string{"[::ffff:10.0.0.0]/104:53,8000-8010", "127.0.0.1:22/tcp", "*:51820/udp"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !acl.Permits(netip.MustParseAddrPort("10.0.0.5:53")) ||
-		!acl.Permits(netip.MustParseAddrPort("10.0.0.9:8005")) ||
+		!acl.PermitsProto(wire.TransportTCP, netip.MustParseAddrPort("10.0.0.5:53")) ||
+		!acl.PermitsProto(wire.TransportUDP, netip.MustParseAddrPort("10.0.0.9:8005")) ||
 		acl.Permits(netip.MustParseAddrPort("10.0.0.5:80")) {
 		t.Fatal("allow matching failed")
+	}
+	if !acl.PermitsProto(wire.TransportTCP, netip.MustParseAddrPort("127.0.0.1:22")) ||
+		acl.PermitsProto(wire.TransportUDP, netip.MustParseAddrPort("127.0.0.1:22")) {
+		t.Fatal("tcp-scoped allow entry failed")
+	}
+	if !acl.PermitsProto(wire.TransportUDP, netip.MustParseAddrPort("192.168.1.5:51820")) ||
+		acl.PermitsProto(wire.TransportTCP, netip.MustParseAddrPort("192.168.1.5:51820")) {
+		t.Fatal("udp-scoped allow entry failed")
 	}
 }
 
@@ -88,7 +97,7 @@ func TestPipeRedundantDedupAndInternalChannel(t *testing.T) {
 
 	pipe := NewPipe(fakeSink{}, tr, Tuning{Batch: 8}, slog.New(slog.DiscardHandler))
 	fwd := NewForwarder(pipe, slog.New(slog.DiscardHandler), "r1", netip.MustParseAddrPort("127.0.0.1:9000"), 3)
-	pipe.SetRoutes([]*Forwarder{fwd})
+	pipe.SetRoutes([]Route{fwd})
 	if pipe.RuleCount() != 1 {
 		t.Fatalf("count = %d, want 1", pipe.RuleCount())
 	}

@@ -6,20 +6,30 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+
+	"github.com/hyunel/natfwd/internal/wire"
 )
 
 type Allow struct {
+	Proto  wire.Transport // 0 = any, TransportUDP, or TransportTCP
 	Prefix netip.Prefix
 	Ports  []PortRange
 }
 
 type PortRange struct{ Lo, Hi uint16 }
 
-// ACL is an immutable set of CIDR/port forwarding allowances.
+// ACL is an immutable set of CIDR/port/protocol forwarding allowances.
 type ACL []Allow
 
 func (acl ACL) Permits(addr netip.AddrPort) bool {
+	return acl.PermitsProto(0, addr)
+}
+
+func (acl ACL) PermitsProto(proto wire.Transport, addr netip.AddrPort) bool {
 	for _, allow := range acl {
+		if allow.Proto != 0 && proto != 0 && allow.Proto != proto {
+			continue
+		}
 		if allow.matches(addr) {
 			return true
 		}
@@ -81,6 +91,26 @@ func parseAllow(s string) ([]Allow, error) {
 	}
 	if s == "*" {
 		return AllowAny(), nil
+	}
+
+	var proto wire.Transport
+	lower := strings.ToLower(s)
+	switch {
+	case strings.HasSuffix(lower, "/tcp"):
+		proto = wire.TransportTCP
+		s = strings.TrimSpace(s[:len(s)-4])
+	case strings.HasSuffix(lower, "/udp"):
+		proto = wire.TransportUDP
+		s = strings.TrimSpace(s[:len(s)-4])
+	}
+	if s == "" {
+		return nil, errors.New("empty")
+	}
+	if s == "*" {
+		return []Allow{
+			{Proto: proto, Prefix: netip.PrefixFrom(netip.IPv4Unspecified(), 0)},
+			{Proto: proto, Prefix: netip.PrefixFrom(netip.IPv6Unspecified(), 0)},
+		}, nil
 	}
 
 	host, ports, hasPorts := s, "", false
@@ -147,7 +177,7 @@ func parseAllow(s string) ([]Allow, error) {
 	}
 	out := make([]Allow, 0, len(prefixes))
 	for _, prefix := range prefixes {
-		out = append(out, Allow{Prefix: prefix, Ports: ranges})
+		out = append(out, Allow{Proto: proto, Prefix: prefix, Ports: ranges})
 	}
 	return out, nil
 }

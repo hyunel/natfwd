@@ -1,7 +1,7 @@
 <div align="center">
   <img src=".github/docs/logo.svg" width="112" height="112" alt="NATFwd logo">
   <h1>NATFwd</h1>
-  <p><strong>Direct peer-to-peer NAT traversal, hole punching, and multi-WAN UDP forwarding in a single binary.</strong></p>
+  <p><strong>Direct peer-to-peer NAT traversal, hole punching, and multi-WAN port forwarding in a single binary.</strong></p>
   <p>
     <a href="#highlights">Highlights</a> ·
     <a href="#how-it-works">How It Works</a> ·
@@ -14,9 +14,9 @@
 
 ---
 
-**NATFwd** builds direct, low-latency UDP tunnels between machines behind NATs and firewalls. Exchange public keys between two peers, and NATFwd handles address discovery, UDP and simultaneous-open TCP hole punching, multi-WAN link scheduling, and automatic relay fallback behind the scenes.
+**NATFwd** builds direct, low-latency peer-to-peer tunnels between machines behind NATs and firewalls. Exchange public keys between two peers, and NATFwd handles address discovery, UDP and simultaneous-open TCP hole punching, multi-WAN link scheduling, and peer relay routing behind the scenes.
 
-NATFwd stays agnostic to what runs inside your datagrams. Layer **WireGuard**, **QUIC**, game servers, real-time media, or custom UDP services on top—your traffic travels peer-to-peer at native link speed without detouring through a central proxy.
+Forward TCP and UDP services directly—**SSH**, **HTTP/HTTPS**, databases, **WireGuard**, **QUIC**, game servers, or real-time media—so your traffic travels peer-to-peer at native link speed without detouring through a central proxy.
 
 <div align="center">
   <picture>
@@ -30,7 +30,7 @@ NATFwd stays agnostic to what runs inside your datagrams. Layer **WireGuard**, *
 
 ## Highlights
 
-- **Direct First, Always Reachable** — Establishes direct UDP paths in milliseconds. Behind strict firewalls or symmetric NATs, it falls back seamlessly to simultaneous-open TCP or peer transit, then upgrades back to direct UDP automatically when conditions clear.
+- **Direct Peer-to-Peer** — Establishes direct UDP and simultaneous-open TCP paths across NATs and CGNAT, with automatic peer-transit routing behind strict symmetric NATs and seamless promotion back to direct links when conditions clear.
 - **Multi-WAN Bonding** — Combine fiber, 5G, and backup connections on the same session with per-peer outbound scheduling: failover, lowest-latency selection, weighted splitting, per-flow balancing, or packet duplication.
 - **Blends Into Everyday Traffic** — Optional `stun`, `http`, and `tls` profiles disguise handshakes and streams so connections pass cleanly through restrictive campus, corporate, or carrier networks.
 - **Zero-Trust Rendezvous** — Every node is identified solely by its public key. Rendezvous Hubs only introduce endpoints—they cannot impersonate peers and never see or carry your payload traffic.
@@ -43,9 +43,9 @@ NATFwd stays agnostic to what runs inside your datagrams. Layer **WireGuard**, *
 
 There is no separate "server" or "client" program in NATFwd. Direction belongs to each forwarding rule rather than the host:
 
-1. **NAT-to-NAT Hole Punching** — Peers register with a lightweight Hub to learn each other's external addresses, punch directly across cone NATs or CGNAT (over UDP or simultaneous-open TCP), and exchange all application data directly.
+1. **NAT-to-NAT Hole Punching** — Peers register with a lightweight Hub to learn each other's external addresses, punch directly across cone NATs or CGNAT over UDP and simultaneous-open TCP, and forward configured ports peer-to-peer.
 2. **Static Public IP & Peer Transit** — Any peer with a public `endpoints` address accepts connections in 1 RTT without a Hub. Peers that cannot punch directly (such as dual random symmetric NATs) can route through a permitted mutual peer via `via = ["peer-name"]` or `via = ["*"]`.
-3. **Hitless Tiered Escalation** — When multiple path tiers are configured (for example: direct UDP first, direct TCP second, peer relay third), NATFwd connects immediately over whichever tier is reachable and promotes hitlessly to higher-priority direct paths in the background.
+3. **Hitless Tiered Routing** — When multiple path tiers are configured (for example, direct links in Tier 1 and peer transit in Tier 2), NATFwd connects immediately over whichever tier is reachable and promotes hitlessly to direct paths in the background.
 
 ---
 
@@ -104,7 +104,7 @@ natfwd hub -c hub.toml
 
 ### 4. Connect Two Peers
 
-Forward local UDP port `127.0.0.1:51820` on **Node A** to `127.0.0.1:51820` on **Node B**:
+Forward local ports on **Node A** to services on **Node B**:
 
 ```toml
 # node-a.toml
@@ -122,8 +122,15 @@ pubkey = "<NODE_B_PUBLIC_KEY>"
 
   [[peer.forward]]
   name = "wireguard"
+  proto = "udp"
   listen = "127.0.0.1:51820"
   target = "127.0.0.1:51820"
+
+  [[peer.forward]]
+  name = "ssh"
+  proto = "tcp"
+  listen = "127.0.0.1:2222"
+  target = "127.0.0.1:22"
 ```
 
 ```toml
@@ -139,7 +146,7 @@ pubkey = "<HUB_PUBLIC_KEY>"
 [[peer]]
 name = "laptop"
 pubkey = "<NODE_A_PUBLIC_KEY>"
-allow = ["127.0.0.1:51820"]
+allow = ["127.0.0.1:51820/udp", "127.0.0.1:22/tcp"]
 ```
 
 Start both peers:
@@ -164,23 +171,23 @@ natfwd bench -c node-a.toml --peer homelab --duration 5s
 
 Each peer schedules its own outbound traffic independently—both ends do not need to use the same mode:
 
-- **`failover`** *(default)* — Uses the highest-priority healthy path while keeping backup links warm for instant switchover.
+- **`failover`** *(default)* — Uses the highest-priority healthy path while keeping standby links warm for instant switchover.
 - **`lowest-latency`** — Continuously measures RTT and jitter across links, migrating automatically to the fastest path.
-- **`weighted`** — Distributes packets across active paths in proportion to configured `weight` values.
-- **`per-flow`** — Pins each local UDP client session to a consistent WAN link to preserve packet ordering.
-- **`redundant`** — Duplicates packets across 2–4 active paths and deduplicates automatically on arrival to absorb packet loss and link cuts.
+- **`weighted`** — Distributes traffic across active paths in proportion to configured `weight` values.
+- **`per-flow`** — Pins each local client session or stream to a consistent WAN link.
+- **`redundant`** — Duplicates datagrams across 2–4 active paths and deduplicates automatically on arrival to absorb packet loss and link cuts.
 
-### Pass Through Restrictive Networks (STUN + TLS Fallback)
+### Disguised Profiles for Restrictive Networks
 
-Prefer disguised UDP first, fall back to simultaneous-open TCP disguised as TLS 1.3 when UDP is blocked, and automatically promote back to UDP if direct UDP opens up:
+Apply protocol disguise profiles (`stun`, `http`, `tls`) so connections blend cleanly into standard network traffic:
 
 ```toml
 [[peer]]
 name = "office"
 pubkey = "<OFFICE_PUBLIC_KEY>"
 paths = [
-  { transport = "udp", obfuscate = "stun", priority = 1 },
-  { transport = "tcp", obfuscate = "tls", host = "cdn.example.com:443", priority = 2 },
+  { transport = "udp", obfuscate = "stun" },
+  { transport = "tcp", obfuscate = "tls", host = "cdn.example.com:443" },
 ]
 ```
 
@@ -203,9 +210,9 @@ paths = [
 ]
 ```
 
-### Hub-less Static Cloud Peer & Relay Fallback
+### Hub-less Static Cloud Peer & Peer Transit
 
-Connect directly to a cloud node via `endpoints` without any `[[hub]]`, and use it as an automatic Tier-3 fallback relay when two NATted peers cannot punch directly:
+Connect directly to a cloud node via `endpoints` without any `[[hub]]`, and use it as a Tier-2 transit hop when two NATted peers cannot punch directly:
 
 ```toml
 [[peer]]
@@ -220,8 +227,8 @@ name = "roaming-peer"
 pubkey = "<ROAMING_PUBLIC_KEY>"
 paths = [
   { transport = "udp", obfuscate = "stun", priority = 1 },
-  { transport = "tcp", obfuscate = "tls", host = "edge.example.com:443", priority = 2 },
-  { via = ["cloud-edge"], priority = 3 }, # or via = ["*"]
+  { transport = "tcp", obfuscate = "tls", host = "edge.example.com:443", priority = 1 },
+  { via = ["cloud-edge"], priority = 2 }, # or via = ["*"]
 ]
 ```
 
@@ -231,7 +238,7 @@ On `cloud-edge`, permit the peers it may relay between (`allow = ["roaming-peer"
 
 ## CLI Commands
 
-- **`natfwd node -c <file>`** — Connect to configured peers and forward UDP traffic (`server` and `client` aliases supported).
+- **`natfwd node -c <file>`** — Connect to configured peers and forward configured ports (`server` and `client` aliases supported).
 - **`natfwd hub -c <file>`** — Run a lightweight public rendezvous and address-reflection server.
 - **`natfwd diag -c <file>`** — Classify local NAT mapping and filtering behavior before deployment.
 - **`natfwd bench -c <file> --peer <name>`** — Measure end-to-end RTT, jitter, packet loss, and upload/download throughput.

@@ -605,6 +605,7 @@ func (n *Node) handleTCPEvent(event tcpEvent, now time.Time) {
 		if session == nil || event.peer.sid != session.sid || n.mux.tcp.replaced(event.peer, session) {
 			return
 		}
+		session.pipe.OnPathDown(event.peer.path)
 		decision := session.tracker.OnPathDown(event.peer.path, now)
 		if decision.ActiveChanged {
 			session.applyPath(decision, now, "hitless failover after tcp close")

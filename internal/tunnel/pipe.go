@@ -118,8 +118,51 @@ func (p *Pipe) expectsRedundantSeq() bool {
 	}
 }
 
-func (p *Pipe) SetRoutes(fwds []*Forwarder) {
-	p.routes.Store(NewRouteTable(fwds))
+func (p *Pipe) SetRoutes(routes []Route) {
+	p.routes.Store(NewRouteTable(routes))
+}
+
+func (p *Pipe) OnPathDown(path wire.PathKey) {
+	if rt := p.routes.Load(); rt != nil {
+		rt.OnPathDown(path)
+	}
+}
+
+func (p *Pipe) ResetStreams() {
+	if rt := p.routes.Load(); rt != nil {
+		rt.ResetStreams()
+	}
+}
+
+func (p *Pipe) PickTCPPath(flowID uint32) (wire.PathKey, bool) {
+	return p.tracker.Plan().PickTCP(flowID)
+}
+
+func (p *Pipe) FormatTCPHeader(dst []byte, channel, op byte, streamID uint32) int {
+	dst[0] = channel
+	off := 1
+	if plan := p.tracker.Plan(); plan != nil && plan.Mode == wire.ScheduleRedundant {
+		binary.BigEndian.PutUint16(dst[1:3], uint16(p.txSeq.Add(1)))
+		off = 3
+	}
+	dst[off] = op
+	binary.BigEndian.PutUint32(dst[off+1:off+5], streamID)
+	return off + 5
+}
+
+func (p *Pipe) SendTCPPayloads(path wire.PathKey, payloads [][]byte) error {
+	if len(payloads) == 0 {
+		return nil
+	}
+	plan := p.tracker.Plan()
+	if plan == nil || path.Transport != wire.TransportTCP || !plan.AllowsData(path) {
+		return ErrNoActivePath
+	}
+	if err := p.sink.WriteTCP(path, payloads); err != nil {
+		return err
+	}
+	p.tracker.NoteDataSent(path, uint64(len(payloads)))
+	return nil
 }
 
 func (p *Pipe) RuleCount() int {
@@ -189,12 +232,14 @@ func (p *Pipe) RoutePacket(path wire.PathKey, pkt []byte, stages *StageSet, now 
 	}
 
 	if rt := p.routes.Load(); rt != nil {
-		if fwd := rt.Lookup(ch); fwd != nil {
+		if fwd := rt.udp[ch]; fwd != nil {
 			if stages != nil {
 				stages.Push(fwd, body)
 			} else {
 				fwd.Deliver([][]byte{body}, now)
 			}
+		} else if tfwd := rt.tcp[ch]; tfwd != nil && path.Transport == wire.TransportTCP {
+			tfwd.DeliverPacket(path, body)
 		}
 	}
 	return true
@@ -567,22 +612,45 @@ func (s *Sender) Flush() error {
 	return firstErr
 }
 
-// --- RouteTable ---
+// --- Route & RouteTable ---
 
-type RouteTable struct {
-	channels [MaxChannels]*Forwarder
-	all      []*Forwarder
+type Route interface {
+	Channel() byte
+	Start() error
+	Sweep(now time.Time)
+	OnPathDown(path wire.PathKey)
+	ResetStreams()
+	Close()
 }
 
-func NewRouteTable(fwds []*Forwarder) *RouteTable {
-	rt := &RouteTable{all: make([]*Forwarder, 0, len(fwds))}
-	for _, f := range fwds {
-		if f == nil {
+type RouteTable struct {
+	udp [MaxChannels]*Forwarder
+	tcp [MaxChannels]*TCPForwarder
+	all []Route
+}
+
+func NewRouteTable(routes []Route) *RouteTable {
+	rt := &RouteTable{all: make([]Route, 0, len(routes))}
+	for _, r := range routes {
+		if r == nil {
 			continue
 		}
-		// Incoming packets carry the opposite owner bit from the forwarder's TX channel.
-		rt.channels[f.channel^ChanPeerOwned] = f
-		rt.all = append(rt.all, f)
+		rxCh := r.Channel() ^ ChanPeerOwned
+		switch f := r.(type) {
+		case *Forwarder:
+			if f == nil {
+				continue
+			}
+			rt.udp[rxCh] = f
+		case *TCPForwarder:
+			if f == nil {
+				continue
+			}
+			rt.tcp[rxCh] = f
+		default:
+			continue
+		}
+		rt.all = append(rt.all, r)
 	}
 	return rt
 }
@@ -591,7 +659,14 @@ func (r *RouteTable) Lookup(ch byte) *Forwarder {
 	if r == nil {
 		return nil
 	}
-	return r.channels[ch]
+	return r.udp[ch]
+}
+
+func (r *RouteTable) LookupTCP(ch byte) *TCPForwarder {
+	if r == nil {
+		return nil
+	}
+	return r.tcp[ch]
 }
 
 func (r *RouteTable) Start() error {
@@ -607,6 +682,18 @@ func (r *RouteTable) Start() error {
 func (r *RouteTable) Sweep(now time.Time) {
 	for _, f := range r.all {
 		f.Sweep(now)
+	}
+}
+
+func (r *RouteTable) OnPathDown(path wire.PathKey) {
+	for _, f := range r.all {
+		f.OnPathDown(path)
+	}
+}
+
+func (r *RouteTable) ResetStreams() {
+	for _, f := range r.all {
+		f.ResetStreams()
 	}
 }
 

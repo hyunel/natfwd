@@ -3,7 +3,7 @@ name = "node-a"
 key_file = "/etc/natfwd/node.key"
 
 [wan]
-# Use binds = ["ip1:0", "ip2:0"] for multi-NIC UDP multipath.
+# Use binds = ["ip1:0", "ip2:0"] for multi-NIC multipath.
 bind = "[::]:0"
 
 [[hub]]
@@ -22,17 +22,23 @@ name = "node-b"
 pubkey = "REPLACE_WITH_NODE_B_PUBLIC_KEY"
 # Multipath mode: failover | lowest-latency | per-flow | weighted | redundant
 multipath = "failover"
-# Priority tiers (1 = highest): direct UDP/TCP first, peer-hk transit as warm-standby fallback.
 paths = [
   { transport = "udp", obfuscate = "stun", priority = 1, weight = 2 },
-  { transport = "tcp", obfuscate = "tls", host = "edge.example.com:443", priority = 2, weight = 1 },
-  { via = ["peer-hk"], priority = 3, weight = 1 },
+  { transport = "tcp", obfuscate = "tls", host = "edge.example.com:443", priority = 1, weight = 1 },
+  { via = ["peer-hk"], priority = 2, weight = 1 },
 ]
 
   [[peer.forward]]
-  name = "primary"
+  name = "wireguard"
+  proto = "udp"
   listen = "127.0.0.1:51820"
   target = "127.0.0.1:52820"
+
+  [[peer.forward]]
+  name = "ssh"
+  proto = "tcp"
+  listen = "127.0.0.1:2222"
+  target = "127.0.0.1:22"
 
 [tuning]
 keepalive = "15s"

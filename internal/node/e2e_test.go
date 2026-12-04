@@ -2,8 +2,10 @@ package node
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -561,5 +563,282 @@ func TestE2E_GracefulByeProviderFlowScaleAndNFW5Payload(t *testing.T) {
 	}
 	if uB.Snapshot().Peers[0].State == "established" {
 		t.Fatalf("peer B remained established %v after graceful Close() despite Bye frame", time.Since(t0))
+	}
+}
+
+func TestE2E_NativeTCPPortForwarding(t *testing.T) {
+	// 1. Config validation: proto="tcp" requires a TCP path; identical listen addr on UDP + TCP is permitted.
+	dir := t.TempDir()
+	kSelf, _ := wire.GenerateKey()
+	kPeer, _ := wire.GenerateKey()
+	badCfg := filepath.Join(dir, "bad.toml")
+	_ = os.WriteFile(badCfg, []byte(fmt.Sprintf(`
+[node]
+key = %q
+[[peer]]
+name = "p"
+pubkey = %q
+paths = [{ transport = "udp" }]
+  [[peer.forward]]
+  name = "ssh"
+  proto = "tcp"
+  listen = "127.0.0.1:2222"
+  target = "127.0.0.1:22"
+`, kSelf.Encode(), kPeer.Public())), 0o600)
+	if _, err := LoadConfig(badCfg, Overrides{}); err == nil {
+		t.Fatal("expected error when proto=tcp forward rule has no tcp path")
+	}
+
+	okCfg := filepath.Join(dir, "ok.toml")
+	_ = os.WriteFile(okCfg, []byte(fmt.Sprintf(`
+[node]
+key = %q
+[[peer]]
+name = "p"
+pubkey = %q
+  [[peer.forward]]
+  name = "dns-udp"
+  proto = "udp"
+  listen = "127.0.0.1:15353"
+  target = "127.0.0.1:53"
+  [[peer.forward]]
+  name = "dns-tcp"
+  proto = "tcp"
+  listen = "127.0.0.1:15353"
+  target = "127.0.0.1:53"
+`, kSelf.Encode(), kPeer.Public())), 0o600)
+	if _, err := LoadConfig(okCfg, Overrides{}); err != nil {
+		t.Fatalf("same listen port for udp + tcp must succeed, got: %v", err)
+	}
+
+	// 2. Start TCP target server on Node B supporting large streaming + half-close (CloseWrite) verification.
+	tcpTargetLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpTargetLn.Close()
+	tcpTargetAddr := tcpTargetLn.Addr().(*net.TCPAddr).AddrPort()
+	go func() {
+		for {
+			c, err := tcpTargetLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var mode [1]byte
+				if _, err := io.ReadFull(conn, mode[:]); err != nil {
+					return
+				}
+				switch mode[0] {
+				case 'E': // Full-duplex streaming echo (exceeds 256 KiB window multiple times).
+					_, _ = io.Copy(conn, conn)
+				case 'H': // Half-close: read until client EOF, then return SHA256 digest + 300 KiB trailer.
+					req, err := io.ReadAll(conn)
+					if err != nil {
+						return
+					}
+					sum := sha256.Sum256(req)
+					_, _ = conn.Write(sum[:])
+					_, _ = conn.Write(bytes.Repeat([]byte("T"), 300<<10))
+				}
+			}(c)
+		}
+	}()
+
+	// Closed TCP port on Node B (allocated then closed so nothing listens -> connection refused -> tcpOpRst).
+	closedLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedTargetAddr := closedLn.Addr().(*net.TCPAddr).AddrPort()
+	_ = closedLn.Close()
+
+	_, hk, hubAddrs := startHubInPkg(t, 2)
+	udpEchoAddr, stopEcho := startEchoInPkg(t)
+	defer stopEcho()
+
+	// Pick a shared local port free on BOTH UDP and TCP to verify dual-protocol port sharing!
+	probeTCP, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedListen := probeTCP.Addr().(*net.TCPAddr).AddrPort()
+	_ = probeTCP.Close()
+	probeResetTCP, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedListen := probeResetTCP.Addr().(*net.TCPAddr).AddrPort()
+	_ = probeResetTCP.Close()
+	deniedUDPListen := freeUDPInPkg(t)
+
+	kA, _ := wire.GenerateKey()
+	kB, _ := wire.GenerateKey()
+	bind := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
+	tuning := Tuning{Batch: 32, Readers: 1, RcvBuf: 1 << 20, SndBuf: 1 << 20, Keepalive: 500 * time.Millisecond, PunchTimeout: 1500 * time.Millisecond}
+	paths := []PathConfig{
+		{Transport: wire.TransportUDP, Obfs: wire.ObfsConfig{Mode: wire.ObfsSTUN}, Priority: 1, Weight: 1},
+		{Transport: wire.TransportTCP, Obfs: wire.ObfsConfig{Mode: wire.ObfsTLS, Host: "tcpfwd.example.com:443"}, Priority: 2, Weight: 1},
+	}
+	// Protocol-scoped ACL on Node B: tcpTargetAddr + closedTargetAddr permitted ONLY for /tcp, udpEchoAddr ONLY for /udp!
+	aclB, err := tunnel.ParseACL([]string{
+		tcpTargetAddr.String() + "/tcp",
+		closedTargetAddr.String() + "/tcp",
+		udpEchoAddr.String() + "/udp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nA, err := New(&Config{
+		Name: "a", PrivateKey: kA, WANBinds: bind, Tuning: tuning,
+		Hubs: []hub.Target{{Addrs: hubAddrs, PubKey: hk.Public()}},
+		Peers: []PeerConfig{{
+			Name: "b", PubKey: kB.Public(), Paths: paths, Allow: tunnel.AllowAny(),
+			Forwards: []ForwardConfig{
+				{Name: "udp-ok", Proto: wire.TransportUDP, Listen: sharedListen, Target: udpEchoAddr},
+				{Name: "tcp-ok", Proto: wire.TransportTCP, Listen: sharedListen, Target: tcpTargetAddr},
+				{Name: "tcp-refused-port", Proto: wire.TransportTCP, Listen: closedListen, Target: closedTargetAddr},
+				{Name: "udp-acl-denied", Proto: wire.TransportUDP, Listen: deniedUDPListen, Target: tcpTargetAddr},
+			},
+		}},
+	}, discardLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nB, err := New(&Config{
+		Name: "b", PrivateKey: kB, WANBinds: bind, Tuning: tuning,
+		Hubs:  []hub.Target{{Addrs: hubAddrs, PubKey: hk.Public()}},
+		Peers: []PeerConfig{{Name: "a", PubKey: kA.Public(), Paths: paths, Allow: aclB}},
+	}, discardLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	errA, errB := make(chan error, 1), make(chan error, 1)
+	go func() { errA <- nA.Run() }()
+	go func() { errB <- nB.Run() }()
+	t.Cleanup(func() { nA.Close(); nB.Close(); <-errA; <-errB })
+	<-nA.Ready()
+	<-nB.Ready()
+
+	// Wait until BOTH UDP primary AND direct TCP path are validated, and B provides 3 of 4 rules (refusing udp-acl-denied).
+	waitUntil(t, 6*time.Second, "dual UDP+TCP paths ready and protocol ACL applied", func() bool {
+		stA, stB := nA.Snapshot(), nB.Snapshot()
+		if len(stA.Peers) == 0 || len(stB.Peers) == 0 || stA.Peers[0].State != "established" || stB.Peers[0].Rules != 3 {
+			return false
+		}
+		hasTCP := false
+		for _, p := range stA.Peers[0].Paths {
+			if p.Transport == "tcp" && (p.State == "active" || p.State == "standby") {
+				hasTCP = true
+				break
+			}
+		}
+		return hasTCP
+	})
+
+	// 3. UDP rule on sharedListen works while UDP is primary, and UDP rule targeting /tcp-only ACL port is blocked.
+	sendEchoAndVerify(t, sharedListen, 10)
+	cDenied, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(deniedUDPListen))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cDenied.Close()
+	_, _ = cDenied.Write([]byte("blocked"))
+	_ = cDenied.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	var dbuf [16]byte
+	if n, err := cDenied.Read(dbuf[:]); err == nil && n > 0 {
+		t.Fatalf("protocol ACL failed: UDP traffic reached /tcp-only target")
+	}
+
+	// 4. 8 concurrent full-duplex TCP streams x 768 KiB (> 3x 256 KiB stream window) in parallel!
+	const streams = 8
+	const streamBytes = 768 << 10
+	errCh := make(chan error, streams)
+	var wg sync.WaitGroup
+	for idx := range streams {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			tc, err := net.DialTimeout("tcp4", sharedListen.String(), 3*time.Second)
+			if err != nil {
+				errCh <- fmt.Errorf("stream %d dial: %w", id, err)
+				return
+			}
+			defer tc.Close()
+			_ = tc.SetDeadline(time.Now().Add(10 * time.Second))
+
+			payload := make([]byte, streamBytes)
+			for i := range payload {
+				payload[i] = byte((i*31 + id*17) & 0xFF)
+			}
+			writeDone := make(chan error, 1)
+			go func() {
+				if _, err := tc.Write([]byte{'E'}); err != nil {
+					writeDone <- err
+					return
+				}
+				_, err := tc.Write(payload)
+				if tcpConn, ok := tc.(*net.TCPConn); ok {
+					_ = tcpConn.CloseWrite()
+				}
+				writeDone <- err
+			}()
+
+			got, err := io.ReadAll(tc)
+			if werr := <-writeDone; werr != nil {
+				errCh <- fmt.Errorf("stream %d write: %w", id, werr)
+				return
+			}
+			if err != nil {
+				errCh <- fmt.Errorf("stream %d read: %w", id, err)
+				return
+			}
+			if !bytes.Equal(got, payload) {
+				errCh <- fmt.Errorf("stream %d payload mismatch: got %d bytes, want %d", id, len(got), len(payload))
+			}
+		}(idx)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// 5. Explicit TCP half-close (CloseWrite): server waits for client EOF before writing digest + 300 KiB reply.
+	hc, err := net.DialTimeout("tcp4", sharedListen.String(), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.Close()
+	_ = hc.SetDeadline(time.Now().Add(8 * time.Second))
+	reqBody := bytes.Repeat([]byte("half-close-request-"), 5000)
+	if _, err := hc.Write(append([]byte{'H'}, reqBody...)); err != nil {
+		t.Fatal(err)
+	}
+	if err := hc.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := io.ReadAll(hc)
+	if err != nil {
+		t.Fatalf("half-close read failed: %v", err)
+	}
+	wantSum := sha256.Sum256(reqBody)
+	if len(resp) != 32+(300<<10) || !bytes.Equal(resp[:32], wantSum[:]) {
+		t.Fatalf("half-close response mismatch: len=%d", len(resp))
+	}
+
+	// 6. Closed target TCP port must immediately RST/close local client without hanging.
+	rc, err := net.DialTimeout("tcp4", closedListen.String(), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	_ = rc.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = rc.Write([]byte("ping"))
+	var rbuf [16]byte
+	if n, err := rc.Read(rbuf[:]); err == nil && n > 0 {
+		t.Fatalf("expected EOF/RST from closed target port, got %d bytes", n)
 	}
 }

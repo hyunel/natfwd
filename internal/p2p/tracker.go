@@ -448,7 +448,7 @@ func (t *Tracker) OnPathPong(path wire.PathKey, token uint64, now time.Time) Dec
 		return d
 	}
 
-	if wasUnavailable || t.isMultiActiveMode() {
+	if wasUnavailable || t.isMultiActiveMode() || path.Transport == wire.TransportTCP {
 		t.rebuildPlanLocked()
 	}
 	return Decision{Validated: true, Current: t.primary}
@@ -933,6 +933,7 @@ func (t *Tracker) rebuildPlanLocked() {
 	pol := t.policy.Load()
 	allowed := make(map[wire.PathKey]*pathRecord, len(t.paths))
 	var candidates []PlanEntry
+	var tcpCandidates []PlanEntry
 	multi := t.isMultiActiveMode()
 
 	primaryPrio, _, okPrimary := pol.matchPath(t.primary)
@@ -952,14 +953,18 @@ func (t *Tracker) rebuildPlanLocked() {
 			prio, w = peerReflexiveRelayPri, 1
 		}
 		allowed[r.path] = r
+		entry := PlanEntry{
+			Key:      r.path,
+			Priority: prio,
+			Weight:   w,
+			SRTT:     r.srtt,
+			record:   r,
+		}
+		if r.path.Transport == wire.TransportTCP {
+			tcpCandidates = append(tcpCandidates, entry)
+		}
 		if r.path == t.primary || (multi && r.confirmed && r.state != PathDegraded) {
-			candidates = append(candidates, PlanEntry{
-				Key:      r.path,
-				Priority: prio,
-				Weight:   w,
-				SRTT:     r.srtt,
-				record:   r,
-			})
+			candidates = append(candidates, entry)
 		} else if r.state == PathActive {
 			r.state = PathStandby
 		}
@@ -1046,12 +1051,60 @@ func (t *Tracker) rebuildPlanLocked() {
 	for i := range active {
 		weightSum += active[i].Weight
 	}
+
+	var tcpActive []PlanEntry
+	tcpWeightSum := 0
+	if len(tcpCandidates) > 0 {
+		slices.SortFunc(tcpCandidates, func(a, b PlanEntry) int {
+			if (a.record.state == PathDegraded) != (b.record.state == PathDegraded) {
+				if a.record.state != PathDegraded {
+					return -1
+				}
+				return 1
+			}
+			if a.Priority != b.Priority {
+				return a.Priority - b.Priority
+			}
+			if a.SRTT > 0 && b.SRTT > 0 && a.SRTT != b.SRTT {
+				sa, sb := a.record.qualityScore(), b.record.qualityScore()
+				if sa != sb {
+					if sa < sb {
+						return -1
+					}
+					return 1
+				}
+			}
+			if t.pathLess(a.Key, b.Key) {
+				return -1
+			}
+			return 1
+		})
+		if pol.schedule == wire.ScheduleWeighted || pol.schedule == wire.SchedulePerFlow {
+			bestTier := tcpCandidates[0].Priority
+			wantHealthy := tcpCandidates[0].record.state != PathDegraded
+			for _, c := range tcpCandidates {
+				if wantHealthy && c.record.state == PathDegraded {
+					continue
+				}
+				if c.Priority == bestTier {
+					tcpActive = append(tcpActive, c)
+					tcpWeightSum += c.Weight
+				}
+			}
+		} else {
+			tcpActive = tcpCandidates[:1]
+			tcpWeightSum = tcpActive[0].Weight
+		}
+	}
+
 	t.plan.Store(&Plan{
 		Mode:         pol.schedule,
 		Primary:      t.primary,
 		Active:       active,
+		TCP:          tcpActive,
 		allowed:      allowed,
 		weightSum:    weightSum,
+		tcpWeightSum: tcpWeightSum,
 		maxRedundant: pol.redundantPaths,
 	})
 }

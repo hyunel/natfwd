@@ -22,10 +22,10 @@ pubkey = "REPLACE_WITH_NODE_A_PUBLIC_KEY"
 multipath = "failover"
 paths = [
   { transport = "udp", obfuscate = "stun", priority = 1, weight = 2 },
-  { transport = "tcp", obfuscate = "tls", host = "edge.example.com:443", priority = 2, weight = 1 },
-  { via = ["*"], priority = 3, weight = 1 },
+  { transport = "tcp", obfuscate = "tls", host = "edge.example.com:443", priority = 1, weight = 1 },
+  { via = ["*"], priority = 2, weight = 1 },
 ]
-allow = ["127.0.0.1:52820"]
+allow = ["127.0.0.1:52820/udp", "127.0.0.1:22/tcp"]
 
 [tuning]
 keepalive = "15s"

@@ -224,7 +224,15 @@ func unmarshalRelay(b []byte) (Body, error) {
 
 type Forward struct {
 	Name   string
+	Proto  Transport
 	Target netip.AddrPort
+}
+
+func (f Forward) EffectiveProto() Transport {
+	if f.Proto == TransportTCP {
+		return TransportTCP
+	}
+	return TransportUDP
 }
 
 type PathProfile struct {
@@ -250,7 +258,7 @@ func ExchangeStaticOverhead(paths []PathProfile, forwards []Forward) int {
 		n += 3 + len(host)
 	}
 	for _, f := range forwards {
-		n += 1 + len(f.Name) + addrPortWireSize(f.Target)
+		n += 2 + len(f.Name) + addrPortWireSize(f.Target)
 	}
 	return n
 }
@@ -274,7 +282,7 @@ func (e *Exchange) TrimToFit() {
 	}
 	keptFwds := 0
 	for _, f := range e.Forwards {
-		sz := 1 + len(f.Name) + addrPortWireSize(f.Target)
+		sz := 2 + len(f.Name) + addrPortWireSize(f.Target)
 		if header+sz > MaxExchangePayload {
 			break
 		}
@@ -362,6 +370,9 @@ func (e *Exchange) appendTo(dst []byte) ([]byte, error) {
 	dst = append(dst, byte(len(e.Forwards)))
 	seenFwd := make(map[string]bool, len(e.Forwards))
 	for _, f := range e.Forwards {
+		if f.Proto != 0 && f.Proto != TransportUDP && f.Proto != TransportTCP {
+			return nil, ErrMalformed
+		}
 		if len(f.Name) == 0 || !f.Target.IsValid() || f.Target.Port() == 0 || seenFwd[f.Name] {
 			return nil, ErrMalformed
 		}
@@ -369,7 +380,7 @@ func (e *Exchange) appendTo(dst []byte) ([]byte, error) {
 			return nil, ErrTooLarge
 		}
 		seenFwd[f.Name] = true
-		dst = append(dst, byte(len(f.Name)))
+		dst = append(dst, byte(f.EffectiveProto()), byte(len(f.Name)))
 		dst = append(dst, f.Name...)
 		var err error
 		dst, err = appendAddrPort(dst, f.Target)
@@ -482,8 +493,10 @@ func decodeExchange(b []byte) (Exchange, error) {
 		e.Forwards = make([]Forward, 0, fwdCnt)
 		seenFwd := make(map[string]bool, fwdCnt)
 		for range fwdCnt {
+			protoRaw, ok0 := rd.u8()
 			nameLen, ok := rd.u8()
-			if !ok || nameLen == 0 {
+			proto := Transport(protoRaw)
+			if !ok0 || !ok || nameLen == 0 || (proto != TransportUDP && proto != TransportTCP) {
 				return Exchange{}, ErrMalformed
 			}
 			nameBytes, ok := rd.take(int(nameLen))
@@ -499,7 +512,7 @@ func decodeExchange(b []byte) (Exchange, error) {
 				return Exchange{}, ErrMalformed
 			}
 			seenFwd[name] = true
-			e.Forwards = append(e.Forwards, Forward{Name: name, Target: ap})
+			e.Forwards = append(e.Forwards, Forward{Name: name, Proto: proto, Target: ap})
 		}
 	}
 
