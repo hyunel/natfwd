@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  test:
+    name: Vet & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Go vet
+        run: go vet ./...
+      - name: Run tests
+        run: go test -count=1 ./...
+
+  build:
+    name: Build (${{ matrix.goos }}/${{ matrix.arch }})
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            arch: x86_64
+            archive: tar.gz
+          - goos: linux
+            goarch: arm64
+            arch: arm64
+            archive: tar.gz
+          - goos: linux
+            goarch: arm
+            goarm: "7"
+            arch: armv7
+            archive: tar.gz
+          - goos: linux
+            goarch: "386"
+            arch: i386
+            archive: tar.gz
+          - goos: windows
+            goarch: amd64
+            arch: x86_64
+            ext: .exe
+            archive: zip
+          - goos: windows
+            goarch: arm64
+            arch: arm64
+            ext: .exe
+            archive: zip
+          - goos: darwin
+            goarch: amd64
+            arch: x86_64
+            archive: tar.gz
+          - goos: darwin
+            goarch: arm64
+            arch: arm64
+            archive: tar.gz
+          - goos: freebsd
+            goarch: amd64
+            arch: x86_64
+            archive: tar.gz
+          - goos: freebsd
+            goarch: arm64
+            arch: arm64
+            archive: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build and package archive
+        env:
+          VERSION: ${{ github.ref_name }}
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          STAGE="stage/natfwd_${VERSION}_${GOOS}_${{ matrix.arch }}"
+          mkdir -p "${STAGE}" out
+          BIN="natfwd${{ matrix.ext }}"
+          go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "${STAGE}/${BIN}" ./cmd/natfwd
+          cp README.md "${STAGE}/"
+          cp -r examples "${STAGE}/"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd "${STAGE}" && zip -qr "${GITHUB_WORKSPACE}/out/natfwd_${VERSION}_${GOOS}_${{ matrix.arch }}.zip" "${BIN}" README.md examples)
+          else
+            tar -C "${STAGE}" -czf "out/natfwd_${VERSION}_${GOOS}_${{ matrix.arch }}.tar.gz" "${BIN}" README.md examples
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.goos }}-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          ls -lh
+          sha256sum * > checksums.txt
+          cat checksums.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+
+  ghcr:
+    name: Publish Container (GHCR)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract container metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/386
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

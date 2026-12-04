@@ -17,6 +17,8 @@ import (
 	"github.com/hyunel/natfwd/internal/wire"
 )
 
+var version = "dev"
+
 const usage = `natfwd - NAT traversal forwarding suite
 
 usage:
@@ -53,8 +55,8 @@ func main() {
 		err = runKeygen(args)
 	case "pubkey":
 		err = runPubkey(args)
-	case "version":
-		fmt.Println("natfwd 0.3.0")
+	case "version", "-v", "--version":
+		fmt.Println("natfwd", version)
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 	default:
