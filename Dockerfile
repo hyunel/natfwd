@@ -13,15 +13,9 @@ COPY internal ./internal
 
 ARG TARGETOS=linux
 ARG TARGETARCH
-ARG TARGETVARIANT
 ARG VERSION=dev
 
-RUN set -eux; \
-    GOARM=""; \
-    if [ "${TARGETARCH}" = "arm" ] && [ -n "${TARGETVARIANT}" ]; then \
-      GOARM="${TARGETVARIANT#v}"; \
-    fi; \
-    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" GOARM="${GOARM}" \
+RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
       go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/natfwd ./cmd/natfwd
 
 FROM scratch

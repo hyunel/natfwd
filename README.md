@@ -53,10 +53,10 @@ There is no separate "server" or "client" program in NATFwd. Direction belongs t
 
 ### 1. Install
 
-Download a prebuilt archive for Linux, Windows, macOS, or FreeBSD from [Releases](https://github.com/hyunel/natfwd/releases), pull the multi-arch container image, or build from source:
+Download a prebuilt archive for Linux, Windows, or macOS from [Releases](https://github.com/hyunel/natfwd/releases), pull the multi-arch container image, or build from source:
 
 ```sh
-# Container (linux/amd64, linux/arm64, linux/arm/v7, linux/386)
+# Container (linux/amd64, linux/arm64)
 docker pull ghcr.io/hyunel/natfwd:latest
 
 # Or build from source

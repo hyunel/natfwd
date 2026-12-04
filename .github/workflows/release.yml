@@ -40,15 +40,6 @@ jobs:
             goarch: arm64
             arch: arm64
             archive: tar.gz
-          - goos: linux
-            goarch: arm
-            goarm: "7"
-            arch: armv7
-            archive: tar.gz
-          - goos: linux
-            goarch: "386"
-            arch: i386
-            archive: tar.gz
           - goos: windows
             goarch: amd64
             arch: x86_64
@@ -64,14 +55,6 @@ jobs:
             arch: x86_64
             archive: tar.gz
           - goos: darwin
-            goarch: arm64
-            arch: arm64
-            archive: tar.gz
-          - goos: freebsd
-            goarch: amd64
-            arch: x86_64
-            archive: tar.gz
-          - goos: freebsd
             goarch: arm64
             arch: arm64
             archive: tar.gz
@@ -86,7 +69,6 @@ jobs:
           VERSION: ${{ github.ref_name }}
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          GOARM: ${{ matrix.goarm }}
           CGO_ENABLED: "0"
         run: |
           set -euo pipefail
@@ -122,7 +104,7 @@ jobs:
         run: |
           set -euo pipefail
           ls -lh
-          sha256sum * > checksums.txt
+          sha256sum natfwd_* > checksums.txt
           cat checksums.txt
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -159,7 +141,7 @@ jobs:
         with:
           context: .
           push: true
-          platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/386
+          platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
