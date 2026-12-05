@@ -22,7 +22,7 @@ const (
 	hkdfSalt = "NATFwd-v4-static-static"
 
 	PurposePeer   = "peer"
-	PurposeHub    = "hub"
+	PurposeHubUDP = "hub"
 	PurposeHubTCP = "hub-tcp"
 )
 

@@ -44,8 +44,8 @@ type Tuning struct {
 
 // TransportSink is the minimal transport hook Pipe needs to dispatch WAN packets.
 type TransportSink interface {
-	WANWriters() []transport.Writer
-	WANGroupIndex(path wire.PathKey) int
+	UDPWriters() []transport.Writer
+	UDPGroupIndex(path wire.PathKey) int
 	WriteTCP(path wire.PathKey, payloads [][]byte) error
 	WriteRelay(chain wire.RelayChain, payloads [][]byte) error
 }
@@ -306,7 +306,7 @@ type relayBatchBuf struct {
 type Sender struct {
 	pipe *Pipe
 
-	wanWriters   []transport.Writer
+	udpWriters   []transport.Writer
 	udpDirty     []bool
 	tcpBatches   []tcpBatchBuf
 	relayBatches []relayBatchBuf
@@ -322,10 +322,10 @@ type Sender struct {
 }
 
 func (p *Pipe) NewSender() *Sender {
-	writers := p.sink.WANWriters()
+	writers := p.sink.UDPWriters()
 	return &Sender{
 		pipe:       p,
-		wanWriters: writers,
+		udpWriters: writers,
 		udpDirty:   make([]bool, len(writers)),
 	}
 }
@@ -379,7 +379,7 @@ func (s *Sender) BeginDirect() bool {
 	return false
 }
 
-// SendPacket frames and queues a Forwarder packet using zero-copy headroom prepending.
+// SendPacket frames and queues a UDPForwarder packet using zero-copy headroom prepending.
 func (s *Sender) SendPacket(channel byte, flowID uint16, pkt *transport.Packet) {
 	headerLen := WireHeader
 	var framed []byte
@@ -543,8 +543,8 @@ func (s *Sender) sealScratch(prot *wire.Protector, framed []byte) []byte {
 }
 
 func (s *Sender) pushUDP(path wire.PathKey, out []byte) {
-	gi := s.pipe.sink.WANGroupIndex(path)
-	if err := s.wanWriters[gi].Push(out, path.Remote); err == nil {
+	gi := s.pipe.sink.UDPGroupIndex(path)
+	if err := s.udpWriters[gi].Push(out, path.Remote); err == nil {
 		s.udpDirty[gi] = true
 		s.pipe.tracker.NoteDataSent(path, 1)
 	}
@@ -574,7 +574,7 @@ func (s *Sender) Flush() error {
 	var firstErr error
 	for gi, dirty := range s.udpDirty {
 		if dirty {
-			if err := s.wanWriters[gi].Flush(); err != nil {
+			if err := s.udpWriters[gi].Flush(); err != nil {
 				s.pipe.log.Debug("udp path flush failed", "err", err)
 				if firstErr == nil {
 					firstErr = err
@@ -625,7 +625,7 @@ type Route interface {
 }
 
 type RouteTable struct {
-	udp [MaxChannels]*Forwarder
+	udp [MaxChannels]*UDPForwarder
 	tcp [MaxChannels]*TCPForwarder
 	all []Route
 }
@@ -638,7 +638,7 @@ func NewRouteTable(routes []Route) *RouteTable {
 		}
 		rxCh := r.Channel() ^ ChanPeerOwned
 		switch f := r.(type) {
-		case *Forwarder:
+		case *UDPForwarder:
 			if f == nil {
 				continue
 			}
@@ -656,7 +656,7 @@ func NewRouteTable(routes []Route) *RouteTable {
 	return rt
 }
 
-func (r *RouteTable) Lookup(ch byte) *Forwarder {
+func (r *RouteTable) LookupUDP(ch byte) *UDPForwarder {
 	if r == nil {
 		return nil
 	}

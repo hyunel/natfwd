@@ -2,12 +2,98 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net"
 	"net/netip"
+	"time"
 
 	"github.com/hyunel/natfwd/internal/transport"
 	"github.com/hyunel/natfwd/internal/wire"
 )
+
+func (h *Hub) openUDPListeners(binds []netip.AddrPort) ([]netip.AddrPort, error) {
+	opt := transport.Options{
+		Batch:       16,
+		MaxDatagram: readBufSize,
+		RcvBuf:      DefaultBufSize,
+		SndBuf:      DefaultBufSize,
+		PacketInfo:  true,
+	}
+	addrs := make([]netip.AddrPort, 0, len(binds))
+	for _, bind := range binds {
+		conn, res, err := transport.ListenUDP(bind, opt)
+		if err != nil {
+			return nil, err
+		}
+		if !h.addUDPConn(conn) {
+			return nil, nil
+		}
+		addr := conn.LocalAddr()
+		addrs = append(addrs, addr)
+		h.log.Info("hub reflector listening",
+			"transport", "udp",
+			"addr", addr,
+			"pubkey", h.cfg.PrivateKey.Public().String(),
+			"rcvbuf", res.RcvBuf)
+	}
+	return addrs, nil
+}
+
+func (h *Hub) serveUDP(idx int, conn transport.Conn) {
+	pkts := make([]transport.Packet, 16)
+	var txBuf [wire.MaxFrameSize]byte
+	for {
+		n, err := conn.ReadBatch(pkts)
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			select {
+			case <-h.done:
+				return
+			default:
+				h.log.Debug("hub udp read error", "addr", conn.LocalAddr(), "err", err)
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
+		}
+		for i := range n {
+			h.handleUDP(idx, conn, pkts[i].Local, pkts[i].Addr, pkts[i].Payload, txBuf[:0])
+		}
+	}
+}
+
+func (h *Hub) handleUDP(idx int, conn transport.Conn, local netip.Addr, src netip.AddrPort, b, txBuf []byte) {
+	if !local.IsValid() {
+		local = conn.LocalAddr().Addr()
+	}
+	if !wire.Looks(b) {
+		h.stats.dropped.Add(1)
+		return
+	}
+	if !h.udpLimiter.allow(src.Addr()) {
+		h.stats.rateLimited.Add(1)
+		return
+	}
+	f, err := wire.Parse(b)
+	if err != nil {
+		h.stats.dropped.Add(1)
+		return
+	}
+	switch f.Type {
+	case wire.TypeRegister:
+		h.handleRegister(idx, conn, local, src, f, txBuf)
+	case wire.TypeKeepalive:
+		h.handleKeepalive(idx, conn, local, src, f, txBuf)
+	case wire.TypeRelay:
+		h.handleRelay(idx, conn, local, src, f, txBuf)
+	case wire.TypeProbe:
+		h.handleProbe(idx, conn, local, src, f, txBuf)
+	default:
+		h.stats.dropped.Add(1)
+	}
+}
 
 func (h *Hub) authenticate(f *wire.Frame) (*registration, bool) {
 	reg, ok := h.registry.lookup(f.SenderID)
@@ -20,22 +106,6 @@ func (h *Hub) authenticate(f *wire.Frame) (*registration, bool) {
 		return nil, false
 	}
 	return reg, true
-}
-
-// parseRegister validates a Register frame's body, sender ID, and allowlist.
-func (h *Hub) parseRegister(f *wire.Frame) (wire.PublicKey, bool) {
-	body, err := f.Body()
-	if err != nil {
-		return wire.PublicKey{}, false
-	}
-	req, isReg := body.(*wire.Register)
-	if !isReg || f.SenderID != req.PubKey.ID() {
-		return wire.PublicKey{}, false
-	}
-	if h.allow != nil && !h.allow[req.PubKey] {
-		return wire.PublicKey{}, false
-	}
-	return req.PubKey, true
 }
 
 func (h *Hub) handleProbe(idx int, conn transport.Conn, local netip.Addr, src netip.AddrPort, f *wire.Frame, txBuf []byte) {
@@ -93,7 +163,7 @@ func (h *Hub) handleRegister(idx int, conn transport.Conn, local netip.Addr, src
 			h.rejectFull(pub, src)
 			return
 		}
-		keys, err := wire.Derive(h.cfg.PrivateKey, pub, wire.PurposeHub)
+		keys, err := wire.Derive(h.cfg.PrivateKey, pub, wire.PurposeHubUDP)
 		if err != nil || !f.Verify(&keys.Recv) {
 			h.stats.dropped.Add(1)
 			return
@@ -195,7 +265,7 @@ func (h *Hub) handleRelay(idx int, conn transport.Conn, local netip.Addr, src ne
 	h.stats.relays.Add(1)
 	relayed := &wire.Relay{Peer: sender.pub.ID(), Inner: env.Inner}
 	for _, rt := range routes {
-		_ = h.reply(h.conns[rt.sock], rt.local, rt.endpoint, f.Session, dst, relayed, txBuf)
+		_ = h.reply(h.udpConns[rt.sock], rt.local, rt.endpoint, f.Session, dst, relayed, txBuf)
 	}
 }
 

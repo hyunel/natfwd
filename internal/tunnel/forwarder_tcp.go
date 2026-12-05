@@ -97,7 +97,7 @@ func (f *TCPForwarder) Start() error {
 	}
 	f.listeners = ls
 	f.localAddr = local
-	f.log.Info("listening for local tcp traffic", "addr", local)
+	f.log.Info("listening for local traffic", "addr", local)
 	for _, l := range ls {
 		f.wg.Add(1)
 		go f.acceptLoop(l)

@@ -583,9 +583,9 @@ func TestImpair_RedundantSurvivesHeavyLossJitterAndBlackout(t *testing.T) {
 }
 
 func TestImpair_UDPBlockedTCPFallbackAndAutoUDPRecovery(t *testing.T) {
-	prev := udpRecoveryInterval
-	udpRecoveryInterval = 500 * time.Millisecond
-	t.Cleanup(func() { udpRecoveryInterval = prev })
+	prev := pathRecoveryInterval
+	pathRecoveryInterval = 500 * time.Millisecond
+	t.Cleanup(func() { pathRecoveryInterval = prev })
 
 	_, hk, hubAddrs := startHubInPkg(t, 2)
 	echoAddr, stopEcho := startEchoInPkg(t)

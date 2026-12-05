@@ -20,6 +20,19 @@ func (s *Session) currentLocalCandidates(now time.Time) []wire.Candidate {
 	return s.tracker.NormalizeCandidates(selected)
 }
 
+func (s *Session) effectiveWireProfiles() []wire.PathProfile {
+	out := make([]wire.PathProfile, 0, len(s.wireProfiles))
+	for _, p := range s.wireProfiles {
+		if s.tracker.Allows(p.Transport) {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return s.wireProfiles
+	}
+	return out
+}
+
 func (s *Session) sendExchange(now time.Time) {
 	local := s.currentLocalCandidates(now)
 	s.lastLocalCandidates = slices.Clone(local)
@@ -29,7 +42,7 @@ func (s *Session) sendExchange(now time.Time) {
 		RxRedundant:  s.peer.Multipath == wire.ScheduleRedundant,
 		RelayCapable: s.node.relay.permitsPeer(peerID),
 		Relays:       s.node.advertisedRelaysFor(peerID),
-		Paths:        s.wireProfiles,
+		Paths:        s.effectiveWireProfiles(),
 		Forwards:     s.wants,
 		Candidates:   local,
 	}
@@ -53,44 +66,6 @@ func (s *Session) onLocalCandidatesChanged(now time.Time) {
 	if sent := s.fireUDPPunchesOnly(s.remoteCandidates); len(sent) > 0 {
 		s.tracker.RecordAttempts(sent)
 	}
-}
-
-func (s *Session) needsUDPPunch() bool {
-	if !s.tracker.Allows(wire.TransportUDP) {
-		return false
-	}
-	if !s.tracker.HasValidatedTransport(wire.TransportUDP) {
-		return true
-	}
-	if len(s.node.mux.wanGroups) <= 1 {
-		return false
-	}
-	snaps := s.tracker.SnapshotPaths()
-	for gi, g := range s.node.mux.wanGroups {
-		reachesRemote := false
-		for _, rc := range s.remoteCandidates {
-			if rc.Transport == wire.TransportUDP && g.bind.Reaches(rc.Endpoint.Addr()) &&
-				s.tracker.AllowsPath(s.node.mux.udpPath(gi, rc.Endpoint)) {
-				reachesRemote = true
-				break
-			}
-		}
-		if !reachesRemote {
-			continue
-		}
-		hasGroup := false
-		for _, ps := range snaps {
-			if ps.Path.Transport == wire.TransportUDP && g.bind.MatchesSocket(ps.Path.Local, ps.Path.Remote, ps.Path.Iface) &&
-				(ps.State == p2p.PathActive || ps.State == p2p.PathStandby) {
-				hasGroup = true
-				break
-			}
-		}
-		if !hasGroup {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Session) sendSolicit() {
@@ -213,7 +188,7 @@ func (s *Session) onOffer(f *wire.Frame, e *wire.Exchange, now time.Time) {
 	s.setSID(f.Session)
 	s.nonce = e.Nonce
 	s.applyExchangeRelayMeta(e)
-	if err := s.negotiatePaths(e.Paths); err != nil {
+	if err := s.negotiatePaths(e.Paths, e.Forwards); err != nil {
 		s.sendExchange(now)
 		s.fail(now, err.Error())
 		return
@@ -239,7 +214,7 @@ func (s *Session) onAnswer(f *wire.Frame, e *wire.Exchange, now time.Time) {
 		s.setFailure("")
 	}
 	s.applyExchangeRelayMeta(e)
-	if err := s.negotiatePaths(e.Paths); err != nil {
+	if err := s.negotiatePaths(e.Paths, e.Forwards); err != nil {
 		s.fail(now, err.Error())
 		return
 	}
@@ -249,7 +224,21 @@ func (s *Session) onAnswer(f *wire.Frame, e *wire.Exchange, now time.Time) {
 	s.beginPunching(now)
 }
 
-func (s *Session) negotiatePaths(remote []wire.PathProfile) error {
+func (s *Session) hasNegotiatedProto(tr wire.Transport, remoteForwards []wire.Forward) bool {
+	for _, r := range s.wants {
+		if r.EffectiveProto() == tr {
+			return true
+		}
+	}
+	for _, r := range remoteForwards {
+		if r.EffectiveProto() == tr {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) negotiatePaths(remote []wire.PathProfile, remoteForwards []wire.Forward) error {
 	transports := make([]wire.Transport, len(remote))
 	for i, profile := range remote {
 		transports[i] = profile.Transport
@@ -257,6 +246,28 @@ func (s *Session) negotiatePaths(remote []wire.PathProfile) error {
 	effective, ok := s.tracker.RestrictRemoteTransports(transports)
 	if !ok {
 		return fmt.Errorf("path negotiation: invalid policy or no mutually enabled transport")
+	}
+	if s.peer.DefaultPaths {
+		needUDP := s.hasNegotiatedProto(wire.TransportUDP, remoteForwards)
+		needTCP := s.hasNegotiatedProto(wire.TransportTCP, remoteForwards)
+		var drop wire.Transport
+		switch {
+		case needTCP && !needUDP && slices.Contains(effective, wire.TransportTCP):
+			drop = wire.TransportUDP
+		case needUDP && !needTCP && slices.Contains(effective, wire.TransportUDP):
+			drop = wire.TransportTCP
+		}
+		if drop != 0 {
+			filtered := make([]wire.Transport, 0, len(transports))
+			for _, tr := range transports {
+				if tr != drop {
+					filtered = append(filtered, tr)
+				}
+			}
+			if narrowed, ok := s.tracker.RestrictRemoteTransports(filtered); ok {
+				effective = narrowed
+			}
+		}
 	}
 
 	var udpConfig, tcpConfig wire.ObfsConfig
@@ -408,19 +419,23 @@ func (s *Session) beginPunching(now time.Time) {
 	s.setState(StatePunching)
 	s.discoverUntil = now.Add(min(s.node.cfg.Tuning.PunchTimeout, secondaryDiscoverDur))
 	s.nextSecondary = now.Add(punchRetry)
-	s.nextUDPRecovery = now.Add(min(udpRecoveryInterval, relayUpgradeInterval))
+	s.nextPathRecovery = now.Add(min(pathRecoveryInterval, relayUpgradeInterval))
 
-	tcpDials := 0
+	tcpCount := 0
 	if s.node.mux.tcp != nil {
 		s.node.mux.tcp.beginAttempt(s)
-		tcpDials = s.node.mux.tcp.dialCandidates(s, s.remoteCandidates)
+		tcpCount = s.node.mux.tcp.dialCandidates(s, s.remoteCandidates)
 	}
-	s.log.Info("punching", "candidates", len(s.remoteCandidates), "tcp_dials", tcpDials)
-	s.firePunches(now, s.remoteCandidates)
+	udpCount, relayCount := s.firePunches(now, s.remoteCandidates)
+	args := []any{"udp", udpCount, "tcp", tcpCount}
+	if relayCount > 0 {
+		args = append(args, "relay", relayCount)
+	}
+	s.log.Info("punching", args...)
 }
 
 func (s *Session) fireUDPPunchesOnly(candidates []wire.Candidate) []wire.PathKey {
-	checklist := s.tracker.BuildChecklist(s.node.mux.wanBindSpecs(), candidates, wire.TransportUDP)
+	checklist := s.tracker.BuildChecklist(s.node.mux.udpBindSpecs(), candidates, wire.TransportUDP)
 	punch := &wire.Punch{Nonce: s.nonce}
 	sent := make([]wire.PathKey, 0, len(checklist))
 	for _, pair := range checklist {
@@ -430,20 +445,22 @@ func (s *Session) fireUDPPunchesOnly(candidates []wire.Candidate) []wire.PathKey
 	return sent
 }
 
-func (s *Session) firePunches(now time.Time, candidates []wire.Candidate) {
+func (s *Session) firePunches(now time.Time, candidates []wire.Candidate) (udpCount, relayCount int) {
 	sent := s.fireUDPPunchesOnly(candidates)
 	relayed := s.fireRelayPunches(now, false)
+	udpCount, relayCount = len(sent), len(relayed)
 	all := append(sent, relayed...)
 	s.tracker.RecordAttempts(all)
 	if len(all) == 0 && !s.hasRelayRules() {
 		s.nextProbe = s.attemptStarted.Add(s.node.cfg.Tuning.PunchTimeout)
-		return
+		return udpCount, relayCount
 	}
 	if now.Sub(s.attemptStarted) < punchBurst*punchSpacing {
 		s.nextProbe = now.Add(punchSpacing)
 	} else {
 		s.nextProbe = now.Add(punchRetry)
 	}
+	return udpCount, relayCount
 }
 
 func (s *Session) beginProbing(now time.Time) {
@@ -593,14 +610,14 @@ func (s *Session) onRelayPrefixDown(prefix wire.RelayChain, finalHop bool, now t
 
 func (s *Session) bindUDPEndpoint(path wire.PathKey) {
 	if path.Transport == wire.TransportUDP {
-		gi := s.node.mux.wanGroupIndex(path)
+		gi := s.node.mux.udpGroupIndex(path)
 		s.node.endpoints.Add(gi, path.Remote, s)
 	}
 }
 
 func (s *Session) unbindUDPEndpoint(path wire.PathKey) {
 	if path.Transport == wire.TransportUDP {
-		gi := s.node.mux.wanGroupIndex(path)
+		gi := s.node.mux.udpGroupIndex(path)
 		s.node.endpoints.Remove(gi, path.Remote, s)
 	}
 }
@@ -660,11 +677,10 @@ func (s *Session) sendControlPath(path wire.PathKey, sid wire.SessionID, body wi
 	}
 }
 
-func (s *Session) routeSummary(plan *p2p.Plan) (sig, primary string, routes, tcpRoutes []string) {
+func (s *Session) routeSummary(plan *p2p.Plan) (sig string, routes, tcpRoutes []string) {
 	if plan == nil || plan.Empty() {
-		return "", "", nil, nil
+		return "", nil, nil
 	}
-	primary = s.node.formatPathRoute(plan.Primary)
 	routes = s.node.formatPlanRoutes(plan.Active)
 	if s.hasTCPForwards() {
 		tcpRoutes = s.node.formatPlanRoutes(plan.TCP)
@@ -675,14 +691,19 @@ func (s *Session) routeSummary(plan *p2p.Plan) (sig, primary string, routes, tcp
 	var b strings.Builder
 	b.WriteString(plan.Mode.String())
 	b.WriteByte('|')
-	b.WriteString(primary)
-	b.WriteByte('|')
 	b.WriteString(strings.Join(routes, ","))
 	if len(tcpRoutes) > 0 {
 		b.WriteByte('|')
 		b.WriteString(strings.Join(tcpRoutes, ","))
 	}
-	return b.String(), primary, routes, tcpRoutes
+	return b.String(), routes, tcpRoutes
+}
+
+func appendRouteArgs(args []any, routes, tcpRoutes []string) []any {
+	if len(tcpRoutes) > 0 {
+		return append(args, "udp_routes", routes, "tcp_routes", tcpRoutes)
+	}
+	return append(args, "routes", routes)
 }
 
 func (s *Session) logRouteChange(why string) {
@@ -691,7 +712,7 @@ func (s *Session) logRouteChange(why string) {
 		return
 	}
 	s.lastRoutePlan = plan
-	sig, primary, routes, tcpRoutes := s.routeSummary(plan)
+	sig, routes, tcpRoutes := s.routeSummary(plan)
 	if sig == s.lastRouteSig {
 		return
 	}
@@ -703,15 +724,9 @@ func (s *Session) logRouteChange(why string) {
 		}
 		return
 	}
-	args := []any{
-		"schedule", plan.Mode.String(),
-		"primary", primary,
-		"routes", routes,
-		"why", why,
-	}
-	if len(tcpRoutes) > 0 {
-		args = append(args, "tcp_routes", tcpRoutes)
-	}
+	args := []any{"schedule", plan.Mode.String()}
+	args = appendRouteArgs(args, routes, tcpRoutes)
+	args = append(args, "why", why)
 	s.log.Info("route changed", args...)
 }
 
@@ -752,24 +767,20 @@ func (s *Session) applyPath(d p2p.Decision, now time.Time, why string) {
 
 		if d.BecameEstablished {
 			plan := s.tracker.Plan()
-			sig, primary, routes, tcpRoutes := s.routeSummary(plan)
+			sig, routes, tcpRoutes := s.routeSummary(plan)
 			s.lastRoutePlan = plan
 			s.lastRouteSig = sig
 			obfsCfg := s.pathObfs(d.Current.Transport)
-			args := []any{
-				"schedule", s.tracker.Schedule().String(),
-				"primary", primary,
-				"routes", routes,
+			args := []any{"schedule", s.tracker.Schedule().String()}
+			args = appendRouteArgs(args, routes, tcpRoutes)
+			args = append(args,
 				"obfuscate", obfsCfg.String(),
 				"why", why,
 				"after", now.Sub(s.attemptStarted).Round(time.Millisecond),
 				"rules", s.pipe.RuleCount(),
-			}
+			)
 			if obfsCfg.Host != "" {
 				args = append(args, "host", obfsCfg.Host)
-			}
-			if len(tcpRoutes) > 0 {
-				args = append(args, "tcp_routes", tcpRoutes)
 			}
 			s.log.Info("established", args...)
 		}

@@ -59,10 +59,9 @@ func (h *Hub) sweepTCPReplays(cutoff time.Time) {
 	}
 }
 
-func (h *Hub) openTCPListeners() error {
-	seen := make(map[netip.AddrPort]bool)
-	for _, udp := range h.conns {
-		bind := udp.LocalAddr()
+func (h *Hub) openTCPListeners(binds []netip.AddrPort) error {
+	seen := make(map[netip.AddrPort]bool, len(binds))
+	for _, bind := range binds {
 		listeners, _, err := transport.ListenTCP(bind, transport.Options{
 			Batch:       1,
 			MaxDatagram: wire.MaxFrameSize,

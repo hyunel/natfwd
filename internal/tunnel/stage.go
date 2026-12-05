@@ -3,7 +3,7 @@ package tunnel
 import "time"
 
 type stagedBatch struct {
-	fwd      *Forwarder
+	fwd      *UDPForwarder
 	payloads [][]byte
 }
 
@@ -26,7 +26,7 @@ type StageSet struct {
 	dUsed   int
 }
 
-func (s *StageSet) Push(fwd *Forwarder, payload []byte) {
+func (s *StageSet) Push(fwd *UDPForwarder, payload []byte) {
 	for i := range s.used {
 		if s.items[i].fwd == fwd {
 			s.items[i].payloads = append(s.items[i].payloads, payload)

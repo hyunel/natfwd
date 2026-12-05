@@ -14,8 +14,8 @@ import (
 	"github.com/hyunel/natfwd/internal/wire"
 )
 
-// Forwarder bridges a local UDP port (consume or provide) with a channel on a Pipe.
-type Forwarder struct {
+// UDPForwarder bridges a local UDP port (consume or provide) with a channel on a Pipe.
+type UDPForwarder struct {
 	pipe     *Pipe
 	log      *slog.Logger
 	addr     netip.AddrPort
@@ -31,26 +31,26 @@ type Forwarder struct {
 	wg     sync.WaitGroup
 }
 
-func NewForwarder(pipe *Pipe, log *slog.Logger, name string, addr netip.AddrPort, channel byte) *Forwarder {
+func NewUDPForwarder(pipe *Pipe, log *slog.Logger, name string, addr netip.AddrPort, channel byte) *UDPForwarder {
 	role := "consume"
 	if channel&ChanPeerOwned != 0 {
 		role = "provide"
 	}
-	return &Forwarder{
+	return &UDPForwarder{
 		pipe:    pipe,
-		log:     log.With("rule", name, "role", role),
+		log:     log.With("rule", name, "proto", "udp", "role", role),
 		addr:    addr,
 		channel: channel,
 		flows:   NewFlowTable(FlowLimit),
 	}
 }
 
-func (f *Forwarder) Channel() byte               { return f.channel }
-func (f *Forwarder) OnPathDown(_ wire.PathKey)   {}
-func (f *Forwarder) ResetStreams()               {}
-func (f *Forwarder) provide() bool               { return f.channel&ChanPeerOwned != 0 }
+func (f *UDPForwarder) Channel() byte               { return f.channel }
+func (f *UDPForwarder) OnPathDown(_ wire.PathKey)   {}
+func (f *UDPForwarder) ResetStreams()               {}
+func (f *UDPForwarder) provide() bool               { return f.channel&ChanPeerOwned != 0 }
 
-func (f *Forwarder) Start() error {
+func (f *UDPForwarder) Start() error {
 	if f.provide() {
 		return nil
 	}
@@ -66,7 +66,7 @@ func (f *Forwarder) Start() error {
 	return nil
 }
 
-func (f *Forwarder) Deliver(payloads [][]byte, now time.Time) {
+func (f *UDPForwarder) Deliver(payloads [][]byte, now time.Time) {
 	if len(payloads) == 0 {
 		return
 	}
@@ -108,7 +108,7 @@ func (f *Forwarder) Deliver(payloads [][]byte, now time.Time) {
 	flushWriter(w)
 }
 
-func (f *Forwarder) targetLocked(id uint16, now time.Time) (transport.Writer, transport.Conn, netip.AddrPort) {
+func (f *UDPForwarder) targetLocked(id uint16, now time.Time) (transport.Writer, transport.Conn, netip.AddrPort) {
 	if f.closed.Load() {
 		return nil, nil, netip.AddrPort{}
 	}
@@ -137,7 +137,7 @@ func (f *Forwarder) targetLocked(id uint16, now time.Time) (transport.Writer, tr
 	return f.writer, nil, fl.addr
 }
 
-func (f *Forwarder) dialFlow(id uint16) (*Flow, error) {
+func (f *UDPForwarder) dialFlow(id uint16) (*Flow, error) {
 	if f.closed.Load() {
 		return nil, net.ErrClosed
 	}
@@ -151,7 +151,7 @@ func (f *Forwarder) dialFlow(id uint16) (*Flow, error) {
 	return fl, nil
 }
 
-func (f *Forwarder) readLoop(conn transport.Conn, fixed *Flow) {
+func (f *UDPForwarder) readLoop(conn transport.Conn, fixed *Flow) {
 	defer f.wg.Done()
 
 	var dedicatedSender *Sender
@@ -212,7 +212,7 @@ func (f *Forwarder) readLoop(conn transport.Conn, fixed *Flow) {
 	}
 }
 
-func (f *Forwarder) Sweep(now time.Time) {
+func (f *UDPForwarder) Sweep(now time.Time) {
 	if n := f.flows.Sweep(now); n > 0 {
 		f.log.Debug("reclaimed idle flows", "count", n)
 	}
@@ -222,7 +222,7 @@ func (f *Forwarder) Sweep(now time.Time) {
 	}
 }
 
-func (f *Forwarder) opts() transport.Options {
+func (f *UDPForwarder) opts() transport.Options {
 	t := f.pipe.Tuning()
 	return transport.Options{
 		RcvBuf:      t.RcvBuf,
@@ -233,7 +233,7 @@ func (f *Forwarder) opts() transport.Options {
 	}
 }
 
-func (f *Forwarder) flowOpts() transport.Options {
+func (f *UDPForwarder) flowOpts() transport.Options {
 	t := f.pipe.Tuning()
 	return transport.Options{
 		Batch:       min(max(t.Batch, 1), 8),
@@ -248,7 +248,7 @@ func flushWriter(w transport.Writer) {
 	}
 }
 
-func (f *Forwarder) Close() {
+func (f *UDPForwarder) Close() {
 	if f.closed.Swap(true) {
 		return
 	}

@@ -60,23 +60,24 @@ type reflectionKey struct {
 type hubLink struct {
 	pub     wire.PublicKey
 	id      wire.KeyID
-	keys    *wire.Keys
+	udpKeys *wire.Keys
 	tcpKeys *wire.Keys
 	addrs   []netip.AddrPort
 
 	replay     wire.Replay
-	counter    atomic.Uint64
+	udpCounter atomic.Uint64
 	tcpCounter atomic.Uint64
 
-	mu          sync.RWMutex
-	reflections map[reflectionKey]reflection
+	mu            sync.RWMutex
+	reflections   map[reflectionKey]reflection
+	tcpRegistered bool
 
-	registered bool
-	lastReply  time.Time
-	nextSend   time.Time
+	udpRegistered bool
+	lastReply     time.Time
+	nextSend      time.Time
 }
 
-func (h *hubLink) nextCounter() uint64    { return h.counter.Add(1) }
+func (h *hubLink) nextUDPCounter() uint64 { return h.udpCounter.Add(1) }
 func (h *hubLink) nextTCPCounter() uint64 { return h.tcpCounter.Add(1) }
 
 func (h *hubLink) handles(addr netip.AddrPort) bool {
@@ -94,12 +95,16 @@ func (h *hubLink) recordReflection(
 		return false, false, false
 	}
 	if tr == wire.TransportUDP {
-		firstReach = !h.registered
-		h.registered = true
+		firstReach = !h.udpRegistered
+		h.udpRegistered = true
 		h.lastReply = now
 	}
 	key := reflectionKey{transport: tr, group: group, via: via}
 	h.mu.Lock()
+	if tr == wire.TransportTCP {
+		firstReach = !h.tcpRegistered
+		h.tcpRegistered = true
+	}
 	prev, seen := h.reflections[key]
 	h.reflections[key] = reflection{endpoint: observed, at: now}
 	h.mu.Unlock()
@@ -171,7 +176,7 @@ func NewClient(key *wire.PrivateKey, sealer *wire.Sealer, targets []Target, log 
 		byID:   make(map[wire.KeyID]*hubLink, len(targets)),
 	}
 	for _, t := range targets {
-		keys, err := wire.Derive(key, t.PubKey, wire.PurposeHub)
+		udpKeys, err := wire.Derive(key, t.PubKey, wire.PurposeHubUDP)
 		if err != nil {
 			return nil, fmt.Errorf("hub %s: %w", t.PubKey.Short(), err)
 		}
@@ -182,7 +187,7 @@ func NewClient(key *wire.PrivateKey, sealer *wire.Sealer, targets []Target, log 
 		l := &hubLink{
 			pub:         t.PubKey,
 			id:          t.PubKey.ID(),
-			keys:        keys,
+			udpKeys:     udpKeys,
 			tcpKeys:     tcpKeys,
 			addrs:       slices.Clone(t.Addrs),
 			reflections: make(map[reflectionKey]reflection, 2*len(t.Addrs)),
@@ -234,17 +239,17 @@ func (c *Client) Tick(
 				expired = append(expired, tr)
 			}
 		}
-		if h.registered && now.Sub(h.lastReply) > keepalive+keepalive/2 {
-			h.registered = false
+		if h.udpRegistered && now.Sub(h.lastReply) > keepalive+keepalive/2 {
+			h.udpRegistered = false
 		}
 		var body wire.Body = &wire.Keepalive{}
-		if !h.registered {
+		if !h.udpRegistered {
 			body = &wire.Register{PubKey: c.key.Public()}
 		}
 		for _, addr := range h.addrs {
 			for gi, local := range wanBinds {
 				if local.Reaches(addr.Addr()) {
-					out, err := c.sealer.Seal(nil, &h.keys.Send, wire.SessionID{}, h.nextCounter(), body)
+					out, err := c.sealer.Seal(nil, &h.udpKeys.Send, wire.SessionID{}, h.nextUDPCounter(), body)
 					if err == nil {
 						sendGroupUDP(gi, addr, out)
 					}
@@ -262,7 +267,7 @@ func (c *Client) HandleUDP(group int, src netip.AddrPort, f *wire.Frame, now tim
 	if h == nil {
 		return Event{}, false
 	}
-	if !f.Authentic(h.keys, &h.replay) {
+	if !f.Authentic(h.udpKeys, &h.replay) {
 		return Event{}, true
 	}
 	body, err := f.Body()
@@ -317,7 +322,7 @@ func (c *Client) SendRelay(
 		for _, addr := range h.addrs {
 			for gi, local := range wanBinds {
 				if local.Reaches(addr.Addr()) {
-					out, err := c.sealer.Seal(nil, &h.keys.Send, sid, h.nextCounter(), env)
+					out, err := c.sealer.Seal(nil, &h.udpKeys.Send, sid, h.nextUDPCounter(), env)
 					if err == nil {
 						sendGroupUDP(gi, addr, out)
 					}
@@ -419,7 +424,7 @@ func (c *Client) ReflectedCandidates(sharedTCPPort func(group int) bool) []wire.
 
 func (c *Client) AllRegisteredAbsent(absent map[wire.KeyID]bool) bool {
 	for _, h := range c.links {
-		if h.registered && !absent[h.id] {
+		if h.udpRegistered && !absent[h.id] {
 			return false
 		}
 	}
@@ -581,10 +586,16 @@ func (c *Client) reflectTCPOnce(
 		if !ok || !refl.Reflected().IsValid() {
 			return wire.ErrMalformed
 		}
-		if _, _, changed := h.recordReflection(wire.TransportTCP, group, via, refl.Reflected(), time.Now()); changed {
-			c.log.Debug("reflected address", "transport", wire.TransportTCP, "group", group, "observed", refl.Reflected(), "via", via)
-			if onChanged != nil {
-				onChanged()
+		if _, firstReach, changed := h.recordReflection(wire.TransportTCP, group, via, refl.Reflected(), time.Now()); firstReach || changed {
+			if firstReach {
+				c.log.Info("hub reachable", "transport", wire.TransportTCP,
+					"hub", h.pub.Short(), "via", via, "observed", refl.Reflected())
+			}
+			if changed {
+				c.log.Debug("reflected address", "transport", wire.TransportTCP, "group", group, "observed", refl.Reflected(), "via", via)
+				if onChanged != nil {
+					onChanged()
+				}
 			}
 		}
 		return nil
@@ -714,7 +725,7 @@ func Diagnose(opts DiagnoseOptions, observe func(p2p.Vantage)) (p2p.Diagnosis, e
 	}
 
 	send := func(h *diagHub, dst netip.AddrPort, sid wire.SessionID, body wire.Body) {
-		out, err := sealer.Seal(nil, &h.keys.Send, sid, h.nextCounter(), body)
+		out, err := sealer.Seal(nil, &h.udpKeys.Send, sid, h.nextUDPCounter(), body)
 		if err == nil {
 			_ = conn.WriteTo(out, dst)
 		}
@@ -736,7 +747,7 @@ func Diagnose(opts DiagnoseOptions, observe func(p2p.Vantage)) (p2p.Diagnosis, e
 					continue
 				}
 				h := hubsByID[f.SenderID]
-				if h == nil || !f.Authentic(h.keys, &h.replay) {
+				if h == nil || !f.Authentic(h.udpKeys, &h.replay) {
 					continue
 				}
 				body, err := f.Body()

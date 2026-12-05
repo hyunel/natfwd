@@ -40,7 +40,7 @@ type PeerStatus struct {
 type Status struct {
 	Name           string
 	PubKey         string
-	WAN            string
+	UDP            string
 	TCP            string
 	Mapping        string
 	Oversize       uint64
@@ -110,7 +110,7 @@ func (n *Node) Snapshot() Status {
 		st.RelayedPackets, st.RelayedBytes, st.RelayRejected = n.relay.stats()
 	}
 	n.lifeMu.Lock()
-	st.WAN, st.TCP, st.Oversize, st.Rejected = n.mux.stats()
+	st.UDP, st.TCP, st.Oversize, st.Rejected = n.mux.stats()
 	n.lifeMu.Unlock()
 
 	for _, s := range n.sessions {

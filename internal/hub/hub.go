@@ -3,7 +3,6 @@ package hub
 import (
 	"errors"
 	"log/slog"
-	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -21,8 +20,8 @@ type Hub struct {
 	sealer *wire.Sealer
 	allow  map[wire.PublicKey]bool
 
-	conns  []transport.Conn
-	connMu sync.Mutex
+	udpConns []transport.Conn
+	connMu   sync.Mutex
 
 	tcpListeners []transport.Listener
 	tcpConns     map[transport.Conn]struct{}
@@ -33,7 +32,7 @@ type Hub struct {
 
 	registry   *registry
 	probes     *probeSet
-	limiter    *limiter
+	udpLimiter *limiter
 	tcpLimiter *limiter
 
 	tcpReplayMu sync.Mutex
@@ -110,7 +109,7 @@ func New(cfg *Config, log *slog.Logger) (*Hub, error) {
 		ready:      make(chan struct{}),
 		tcpSlots:   make(chan struct{}, maxSess),
 		registry:   newRegistry(maxSess),
-		limiter:    newLimiter(cfg.RateLimitPPS),
+		udpLimiter: newLimiter(cfg.RateLimitPPS),
 		tcpLimiter: newLimiter(max(cfg.RateLimitPPS, 20)),
 		tcpReplays: make(map[wire.KeyID]*tcpReplayState),
 	}
@@ -131,8 +130,8 @@ func (h *Hub) Ready() <-chan struct{} { return h.ready }
 func (h *Hub) Addrs() []netip.AddrPort {
 	h.connMu.Lock()
 	defer h.connMu.Unlock()
-	out := make([]netip.AddrPort, len(h.conns))
-	for i, c := range h.conns {
+	out := make([]netip.AddrPort, len(h.udpConns))
+	for i, c := range h.udpConns {
 		out[i] = c.LocalAddr()
 	}
 	return out
@@ -144,30 +143,12 @@ func (h *Hub) Run() error {
 		return nil
 	default:
 	}
-	opt := transport.Options{
-		Batch:       16,
-		MaxDatagram: readBufSize,
-		RcvBuf:      DefaultBufSize,
-		SndBuf:      DefaultBufSize,
-		PacketInfo:  true,
+	addrs, err := h.openUDPListeners(h.cfg.Binds)
+	if err != nil {
+		h.closeConns()
+		return err
 	}
-
-	for _, bind := range h.cfg.Binds {
-		conn, res, err := transport.ListenUDP(bind, opt)
-		if err != nil {
-			h.closeConns()
-			return err
-		}
-		if !h.addConn(conn) {
-			return nil
-		}
-		h.log.Info("hub reflector listening",
-			"transport", "udp",
-			"addr", conn.LocalAddr(),
-			"pubkey", h.cfg.PrivateKey.Public().String(),
-			"rcvbuf", res.RcvBuf)
-	}
-	if err := h.openTCPListeners(); err != nil {
+	if err := h.openTCPListeners(addrs); err != nil {
 		h.closeConns()
 		return err
 	}
@@ -181,10 +162,10 @@ func (h *Hub) Run() error {
 	if singleBind {
 		h.log.Warn("hub bound to a single address; NAT mapping classification will be inconclusive")
 	}
-	h.probes.open(h.conns, singleBind)
+	h.probes.open(h.udpConns, singleBind)
 	h.readyOnce.Do(func() { close(h.ready) })
 	h.log.Info("hub ready",
-		"udp_listeners", len(h.conns),
+		"udp_listeners", len(h.udpConns),
 		"tcp_listeners", len(h.tcpListeners),
 		"probe_sockets", h.probes.count(),
 		"max_sessions", h.cfg.MaxSessions,
@@ -193,8 +174,8 @@ func (h *Hub) Run() error {
 		"allowlist", len(h.cfg.Allow))
 
 	var wg sync.WaitGroup
-	for i, conn := range h.conns {
-		wg.Go(func() { h.serve(i, conn) })
+	for i, conn := range h.udpConns {
+		wg.Go(func() { h.serveUDP(i, conn) })
 	}
 	for _, listener := range h.tcpListeners {
 		wg.Go(func() { h.serveTCP(listener) })
@@ -214,7 +195,7 @@ func (h *Hub) Close() {
 	h.closeConns()
 }
 
-func (h *Hub) addConn(conn transport.Conn) bool {
+func (h *Hub) addUDPConn(conn transport.Conn) bool {
 	h.connMu.Lock()
 	defer h.connMu.Unlock()
 	select {
@@ -222,7 +203,7 @@ func (h *Hub) addConn(conn transport.Conn) bool {
 		conn.Close()
 		return false
 	default:
-		h.conns = append(h.conns, conn)
+		h.udpConns = append(h.udpConns, conn)
 		return true
 	}
 }
@@ -260,14 +241,14 @@ func (h *Hub) untrackTCPConn(conn transport.Conn) {
 
 func (h *Hub) closeConns() {
 	h.connMu.Lock()
-	conns := append([]transport.Conn(nil), h.conns...)
+	udpConns := append([]transport.Conn(nil), h.udpConns...)
 	tcpListeners := append([]transport.Listener(nil), h.tcpListeners...)
 	tcpConns := make([]transport.Conn, 0, len(h.tcpConns))
 	for c := range h.tcpConns {
 		tcpConns = append(tcpConns, c)
 	}
 	h.connMu.Unlock()
-	for _, c := range conns {
+	for _, c := range udpConns {
 		c.Close()
 	}
 	for _, listener := range tcpListeners {
@@ -277,6 +258,22 @@ func (h *Hub) closeConns() {
 		c.Close()
 	}
 	h.probes.closeAll()
+}
+
+// parseRegister validates a Register frame's body, sender ID, and allowlist.
+func (h *Hub) parseRegister(f *wire.Frame) (wire.PublicKey, bool) {
+	body, err := f.Body()
+	if err != nil {
+		return wire.PublicKey{}, false
+	}
+	req, isReg := body.(*wire.Register)
+	if !isReg || f.SenderID != req.PubKey.ID() {
+		return wire.PublicKey{}, false
+	}
+	if h.allow != nil && !h.allow[req.PubKey] {
+		return wire.PublicKey{}, false
+	}
+	return req.PubKey, true
 }
 
 func (h *Hub) Snapshot() Stats {
@@ -298,61 +295,6 @@ func (h *Hub) logActivity(message string) {
 		"unregistered", s.Unregistered)
 }
 
-func (h *Hub) serve(idx int, conn transport.Conn) {
-	pkts := make([]transport.Packet, 16)
-	var txBuf [wire.MaxFrameSize]byte
-	for {
-		n, err := conn.ReadBatch(pkts)
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			select {
-			case <-h.done:
-				return
-			default:
-				h.log.Debug("hub udp read error", "addr", conn.LocalAddr(), "err", err)
-				time.Sleep(5 * time.Millisecond)
-				continue
-			}
-		}
-		for i := range n {
-			h.handle(idx, conn, pkts[i].Local, pkts[i].Addr, pkts[i].Payload, txBuf[:0])
-		}
-	}
-}
-
-func (h *Hub) handle(idx int, conn transport.Conn, local netip.Addr, src netip.AddrPort, b, txBuf []byte) {
-	if !local.IsValid() {
-		local = conn.LocalAddr().Addr()
-	}
-	if !wire.Looks(b) {
-		h.stats.dropped.Add(1)
-		return
-	}
-	if !h.limiter.allow(src.Addr()) {
-		h.stats.rateLimited.Add(1)
-		return
-	}
-	f, err := wire.Parse(b)
-	if err != nil {
-		h.stats.dropped.Add(1)
-		return
-	}
-	switch f.Type {
-	case wire.TypeRegister:
-		h.handleRegister(idx, conn, local, src, f, txBuf)
-	case wire.TypeKeepalive:
-		h.handleKeepalive(idx, conn, local, src, f, txBuf)
-	case wire.TypeRelay:
-		h.handleRelay(idx, conn, local, src, f, txBuf)
-	case wire.TypeProbe:
-		h.handleProbe(idx, conn, local, src, f, txBuf)
-	default:
-		h.stats.dropped.Add(1)
-	}
-}
-
 func (h *Hub) expireLoop() {
 	interval := max(h.cfg.SessionTTL/2, 50*time.Millisecond)
 	t := time.NewTicker(interval)
@@ -372,7 +314,7 @@ func (h *Hub) expireLoop() {
 				h.logActivity("hub activity")
 				nextActivityLog = now.Add(time.Minute)
 			}
-			h.limiter.sweep()
+			h.udpLimiter.sweep()
 			h.tcpLimiter.sweep()
 			h.sweepTCPReplays(cutoff)
 		}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/hyunel/natfwd/internal/p2p"
+	"github.com/hyunel/natfwd/internal/transport"
 	"github.com/hyunel/natfwd/internal/tunnel"
 	"github.com/hyunel/natfwd/internal/wire"
 )
@@ -59,7 +60,7 @@ const (
 
 var (
 	retryAfterFailure    = 30 * time.Second
-	udpRecoveryInterval  = 10 * time.Second
+	pathRecoveryInterval = 10 * time.Second
 	relayUpgradeInterval = 2 * time.Second
 )
 
@@ -106,11 +107,11 @@ type Session struct {
 	peerSignalEpoch   uint64
 	peerSignalCounter uint64
 
-	replay          wire.Replay
-	nextSweep       time.Time
-	discoverUntil   time.Time
-	nextSecondary   time.Time
-	nextUDPRecovery time.Time
+	replay           wire.Replay
+	nextSweep        time.Time
+	discoverUntil    time.Time
+	nextSecondary    time.Time
+	nextPathRecovery time.Time
 
 	consumers []tunnel.Route
 	wants     []wire.Forward
@@ -146,6 +147,13 @@ func newSession(n *Node, peer PeerConfig) (*Session, error) {
 	self := n.key.Public()
 	if bytes.Compare(self[:], peer.PubKey[:]) < 0 {
 		role = p2p.Controller
+	}
+	if len(peer.Paths) == 0 {
+		peer.Paths = []PathConfig{
+			{Transport: wire.TransportUDP, Weight: 1},
+			{Transport: wire.TransportTCP, Weight: 1},
+		}
+		peer.DefaultPaths = true
 	}
 	wireProfiles := buildWireProfiles(peer.Paths)
 	tracker := p2p.NewTracker(role)
@@ -187,7 +195,7 @@ func newSession(n *Node, peer PeerConfig) (*Session, error) {
 		if proto == wire.TransportTCP {
 			s.consumers[i] = tunnel.NewTCPForwarder(s.pipe, s.log, rule.Name, rule.Listen, byte(i))
 		} else {
-			s.consumers[i] = tunnel.NewForwarder(s.pipe, s.log, rule.Name, rule.Listen, byte(i))
+			s.consumers[i] = tunnel.NewUDPForwarder(s.pipe, s.log, rule.Name, rule.Listen, byte(i))
 		}
 	}
 	return s, nil
@@ -384,7 +392,7 @@ func (s *Session) applyPeerWants(reqs []wire.Forward) {
 				s.providers[i] = tunnel.NewTCPForwarder(s.pipe, s.log, r.Name, r.Target, ch)
 				_ = s.providers[i].Start()
 			} else {
-				s.providers[i] = tunnel.NewForwarder(s.pipe, s.log, r.Name, r.Target, ch)
+				s.providers[i] = tunnel.NewUDPForwarder(s.pipe, s.log, r.Name, r.Target, ch)
 			}
 		}
 	}
@@ -472,7 +480,7 @@ func (s *Session) resetAttempt(now time.Time) {
 	s.absentFrom = nil
 	s.discoverUntil = time.Time{}
 	s.nextSecondary = time.Time{}
-	s.nextUDPRecovery = time.Time{}
+	s.nextPathRecovery = time.Time{}
 	s.setState(StateSignaling)
 	s.syncRelayAvailability(now)
 }
@@ -558,23 +566,22 @@ func (s *Session) tickEstablished(now time.Time) {
 		s.nextSecondary = now.Add(punchRetry)
 	}
 
-	// Background preferred-transport & multi-WAN upgrade: re-punch missing UDP WAN groups or direct TCP.
-	if s.State() == StateEstablished && !now.Before(s.nextUDPRecovery) {
+	// Background preferred-transport & multi-WAN upgrade: re-punch missing UDP or TCP WAN binds.
+	if s.State() == StateEstablished && !now.Before(s.nextPathRecovery) {
 		curPath, ok := s.CurrentPath()
-		interval := udpRecoveryInterval
+		interval := pathRecoveryInterval
 		if ok && curPath.Transport == wire.TransportRelay {
-			interval = min(udpRecoveryInterval, relayUpgradeInterval)
-		} else if s.tracker.HasValidatedTransport(wire.TransportUDP) {
-			interval = min(udpRecoveryInterval, max(4*s.node.cfg.Tuning.Keepalive, 2*time.Second))
+			interval = min(pathRecoveryInterval, relayUpgradeInterval)
+		} else if s.tracker.HasValidatedTransport(wire.TransportUDP) || s.tracker.HasValidatedTransport(wire.TransportTCP) {
+			interval = min(pathRecoveryInterval, max(4*s.node.cfg.Tuning.Keepalive, 2*time.Second))
 		}
 		attempted := false
-		if s.needsUDPPunch() {
+		if s.needsDirectPath(wire.TransportUDP) {
 			sent := s.fireUDPPunchesOnly(s.remoteCandidates)
 			s.tracker.RecordAttempts(sent)
 			attempted = true
 		}
-		if s.node.mux.tcp != nil && s.tracker.Allows(wire.TransportTCP) &&
-			((ok && curPath.Transport == wire.TransportRelay && !s.tracker.HasValidatedTransport(wire.TransportTCP)) || s.needsTCPPath()) {
+		if s.needsDirectPath(wire.TransportTCP) {
 			cands := s.remoteCandidates
 			if len(s.predictions) > 0 {
 				cands = append(slices.Clone(s.remoteCandidates), s.predictions...)
@@ -583,7 +590,7 @@ func (s *Session) tickEstablished(now time.Time) {
 			attempted = true
 		}
 		if attempted {
-			s.nextUDPRecovery = now.Add(interval)
+			s.nextPathRecovery = now.Add(interval)
 		}
 	}
 
@@ -604,36 +611,54 @@ func (s *Session) tickEstablished(now time.Time) {
 	}
 }
 
-func (s *Session) hasTCPForwards() bool {
+func (s *Session) hasForwardProto(tr wire.Transport) bool {
 	for _, r := range s.wants {
-		if r.EffectiveProto() == wire.TransportTCP {
+		if r.EffectiveProto() == tr {
 			return true
 		}
 	}
 	for _, r := range s.peerWants {
-		if r.EffectiveProto() == wire.TransportTCP {
+		if r.EffectiveProto() == tr {
 			return true
 		}
 	}
 	return false
 }
 
-func (s *Session) needsTCPPath() bool {
-	if !s.tracker.Allows(wire.TransportTCP) || s.node.mux.tcp == nil || !s.hasTCPForwards() {
+func (s *Session) hasUDPForwards() bool { return s.hasForwardProto(wire.TransportUDP) }
+func (s *Session) hasTCPForwards() bool { return s.hasForwardProto(wire.TransportTCP) }
+
+func (s *Session) needsDirectPath(tr wire.Transport) bool {
+	if !s.tracker.Allows(tr) {
 		return false
 	}
-	if !s.tracker.HasValidatedTransport(wire.TransportTCP) {
+	var binds []transport.BindSpec
+	switch tr {
+	case wire.TransportUDP:
+		binds = s.node.mux.udpBindSpecs()
+	case wire.TransportTCP:
+		if s.node.mux.tcp == nil {
+			return false
+		}
+		binds = s.node.mux.tcp.binds
+	default:
+		return false
+	}
+	if !s.tracker.HasValidatedTransport(tr) {
+		if tr == wire.TransportTCP && !s.hasTCPForwards() && s.tracker.HasValidatedTransport(wire.TransportUDP) {
+			return false
+		}
 		return true
 	}
-	if len(s.node.mux.tcp.binds) <= 1 {
+	if len(binds) <= 1 {
 		return false
 	}
 	snaps := s.tracker.SnapshotPaths()
-	for _, b := range s.node.mux.tcp.binds {
+	for _, b := range binds {
 		reachesRemote := false
 		for _, rc := range s.remoteCandidates {
-			if rc.Transport == wire.TransportTCP && b.Reaches(rc.Endpoint.Addr()) &&
-				s.tracker.AllowsPath(wire.PathKey{Transport: wire.TransportTCP, Local: b.Addr, Remote: rc.Endpoint, Iface: b.Iface}) {
+			if rc.Transport == tr && b.Reaches(rc.Endpoint.Addr()) &&
+				s.tracker.AllowsPath(wire.PathKey{Transport: tr, Local: b.Addr, Remote: rc.Endpoint, Iface: b.Iface}) {
 				reachesRemote = true
 				break
 			}
@@ -643,7 +668,7 @@ func (s *Session) needsTCPPath() bool {
 		}
 		hasBind := false
 		for _, ps := range snaps {
-			if ps.Path.Transport == wire.TransportTCP && b.MatchesSocket(ps.Path.Local, ps.Path.Remote, ps.Path.Iface) &&
+			if ps.Path.Transport == tr && b.MatchesSocket(ps.Path.Local, ps.Path.Remote, ps.Path.Iface) &&
 				(ps.State == p2p.PathActive || ps.State == p2p.PathStandby) {
 				hasBind = true
 				break

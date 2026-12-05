@@ -111,8 +111,8 @@ func (n *Node) Ready() <-chan struct{} { return n.ready }
 func (n *Node) WANAddrs() []netip.AddrPort {
 	n.lifeMu.Lock()
 	defer n.lifeMu.Unlock()
-	out := make([]netip.AddrPort, len(n.mux.wanGroups))
-	for i, g := range n.mux.wanGroups {
+	out := make([]netip.AddrPort, len(n.mux.udpGroups))
+	for i, g := range n.mux.udpGroups {
 		out[i] = g.bind.Addr
 	}
 	return out
@@ -167,38 +167,42 @@ func (n *Node) Run() error {
 			for _, s := range n.sessions {
 				s.close()
 			}
-			n.mux.setGroups(nil)
+			n.mux.setUDPGroups(nil)
 			n.lifeMu.Unlock()
 		}
 	}()
 
-	n.mux.setGroups(groups)
-	wanSpecs := n.mux.wanBindSpecs()
+	n.mux.setUDPGroups(groups)
+	wanSpecs := n.mux.udpBindSpecs()
 	if err := n.hubs.RestrictToBinds(wanSpecs); err != nil {
 		return fmt.Errorf("node: %w", err)
 	}
-	tcpBind := "disabled"
 	if n.usesTransport(wire.TransportTCP) {
 		tcp, err := newTCPPool(n, wanSpecs)
 		if err != nil {
 			return fmt.Errorf("node: %w", err)
 		}
 		n.mux.tcp = tcp
-		n.mux.tcp.start()
-		tcpBind = tcp.bind.String()
 	}
 
 	totalReaders := 0
-	bindLabels := make([]string, len(groups))
+	udpBinds := make([]string, len(groups))
 	for i, g := range groups {
 		totalReaders += len(g.conns)
-		bindLabels[i] = g.bind.String()
+		udpBinds[i] = g.bind.String()
+	}
+	var tcpBinds []string
+	if n.mux.tcp != nil {
+		tcpBinds = make([]string, len(n.mux.tcp.binds))
+		for i, b := range n.mux.tcp.binds {
+			tcpBinds[i] = b.String()
+		}
 	}
 	n.log.Info("node started",
 		"name", n.cfg.Name,
 		"pubkey", n.key.Public().String(),
-		"binds", bindLabels,
-		"tcp", tcpBind,
+		"udp", udpBinds,
+		"tcp", tcpBinds,
 		"readers", totalReaders,
 		"gso", firstRes.GSO,
 		"gro", firstRes.GRO,
@@ -215,6 +219,9 @@ func (n *Node) Run() error {
 		if err := s.start(); err != nil {
 			return fmt.Errorf("node: peer %s: %w", s.peer.Name, err)
 		}
+	}
+	if n.mux.tcp != nil {
+		n.mux.tcp.start()
 	}
 
 	n.wg.Add(totalReaders + 1)
@@ -265,7 +272,7 @@ func (n *Node) udpReflectionsReady(now time.Time) bool {
 	if !n.startedAt.IsZero() && now.Sub(n.startedAt) >= 400*time.Millisecond {
 		return true
 	}
-	return n.hubs.HasAllUDPGroups(len(n.mux.wanGroups))
+	return n.hubs.HasAllUDPGroups(len(n.mux.udpGroups))
 }
 
 func (n *Node) enqueueCtrl(msg ctrlMsg, b []byte) {
@@ -316,14 +323,14 @@ func (n *Node) controlLoop() error {
 				n.handleRelayedFrame(m.relayFrom, m.relayChain, *m.buf, now)
 				n.bufPool.Put(m.buf)
 			default:
-				n.handleControl(m.group, m.src, *m.buf, m.unmasked, now)
+				n.handleUDPControl(m.group, m.src, *m.buf, m.unmasked, now)
 				n.bufPool.Put(m.buf)
 			}
 		case event := <-n.tcpCtrl:
 			n.handleTCPEvent(event, time.Now())
 		case now := <-tick.C:
 			n.mux.checkPathMTU()
-			wanBinds := n.mux.wanBindSpecs()
+			wanBinds := n.mux.udpBindSpecs()
 			for _, tr := range n.hubs.Tick(now, n.cfg.Tuning.Keepalive, wanBinds, n.mux.sendGroupUDP) {
 				n.onReflectionChanged(tr, now)
 			}
@@ -334,7 +341,7 @@ func (n *Node) controlLoop() error {
 	}
 }
 
-func (n *Node) handleControl(groupIdx int, src netip.AddrPort, raw []byte, unmasked bool, now time.Time) {
+func (n *Node) handleUDPControl(groupIdx int, src netip.AddrPort, raw []byte, unmasked bool, now time.Time) {
 	var b []byte
 	var handshake wire.Handshake
 	if unmasked {
@@ -347,7 +354,7 @@ func (n *Node) handleControl(groupIdx int, src netip.AddrPort, raw []byte, unmas
 		if !unmasked && !handshake.Active() {
 			if s, inner := n.tryUnmaskPeer(raw); s != nil {
 				if pf, err := wire.Parse(inner); err == nil {
-					n.handlePeerFrame(groupIdx, src, pf, inner, wire.Handshake{}, now)
+					n.handleUDPPeerFrame(groupIdx, src, pf, inner, wire.Handshake{}, now)
 					return
 				}
 			}
@@ -363,7 +370,7 @@ func (n *Node) handleControl(groupIdx int, src netip.AddrPort, raw []byte, unmas
 		n.handleHubEvent(ev, now)
 		return
 	}
-	n.handlePeerFrame(groupIdx, src, f, raw, handshake, now)
+	n.handleUDPPeerFrame(groupIdx, src, f, raw, handshake, now)
 }
 
 func (n *Node) handleRelayedFrame(originID wire.KeyID, revChain wire.RelayChain, raw []byte, now time.Time) {
@@ -493,7 +500,7 @@ func withObservedCandidate(e *wire.Exchange, src netip.AddrPort) *wire.Exchange 
 	return &cp
 }
 
-func (n *Node) handlePeerFrame(
+func (n *Node) handleUDPPeerFrame(
 	groupIdx int,
 	src netip.AddrPort,
 	f *wire.Frame,
@@ -582,7 +589,7 @@ func (n *Node) onReflectionChanged(tr wire.Transport, now time.Time) {
 func (n *Node) selfCandidates(now time.Time) []wire.Candidate {
 	if n.hostCandidates == nil || now.Sub(n.hostCandidatesAt) >= 30*time.Second {
 		var hosts []wire.Candidate
-		for _, g := range n.mux.wanGroups {
+		for _, g := range n.mux.udpGroups {
 			if !g.bind.Addr.Addr().IsUnspecified() {
 				hosts = append(hosts,
 					wire.Candidate{Transport: wire.TransportUDP, Endpoint: g.bind.Addr, Origin: wire.OriginHost},
@@ -612,7 +619,7 @@ func (n *Node) reachable(cands []wire.Candidate) []wire.Candidate {
 		if !c.Transport.IsDirect() {
 			continue
 		}
-		for _, g := range n.mux.wanGroups {
+		for _, g := range n.mux.udpGroups {
 			if g.bind.Reaches(c.Endpoint.Addr()) {
 				out = append(out, c)
 				break
@@ -682,7 +689,7 @@ func (n *Node) sendViaHubs(s *Session, body wire.Body) {
 			return
 		}
 		if n.hubs.Len() > 0 {
-			n.hubs.SendRelay(s.peer.PubKey.ID(), s.sid, inner, n.mux.wanBindSpecs(), n.mux.sendGroupUDP)
+			n.hubs.SendRelay(s.peer.PubKey.ID(), s.sid, inner, n.mux.udpBindSpecs(), n.mux.sendGroupUDP)
 		}
 		for i := range min(len(chains), 2) {
 			_ = n.relay.SendControl(s.peer.PubKey.ID(), chains[i], inner)
@@ -698,14 +705,14 @@ func (n *Node) sendViaHubs(s *Session, body wire.Body) {
 		pkt := s.pipe.Protector().SealControl(nil, directInner)
 		for _, dst := range targets {
 			sent := false
-			for gi, g := range n.mux.wanGroups {
+			for gi, g := range n.mux.udpGroups {
 				if g.bind.Reaches(dst.Addr()) && s.tracker.AllowsPath(n.mux.udpPath(gi, dst)) {
 					n.mux.sendGroupUDP(gi, dst, pkt)
 					sent = true
 				}
 			}
 			if !sent {
-				for gi, g := range n.mux.wanGroups {
+				for gi, g := range n.mux.udpGroups {
 					if g.bind.Reaches(dst.Addr()) {
 						n.mux.sendGroupUDP(gi, dst, pkt)
 						break

@@ -63,6 +63,7 @@ type PeerConfig struct {
 	Multipath      wire.ScheduleMode
 	RedundantPaths int
 	Paths          []PathConfig
+	DefaultPaths   bool
 	Forwards       []ForwardConfig
 	Allow          tunnel.ACL
 	AllowAllPeers  bool
@@ -503,6 +504,7 @@ func resolvePeer(i int, p rawPeer, seenListen map[listenSlot]bool) (*PeerConfig,
 		Endpoints:      eps,
 		Multipath:      mode,
 		RedundantPaths: redPaths,
+		DefaultPaths:   len(p.Paths) == 0,
 	}
 	if peer.Name == "" {
 		peer.Name = pub.Short()

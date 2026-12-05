@@ -397,7 +397,7 @@ func printStatus(s node.Status) {
 	if s.RelayedPackets > 0 || s.RelayRejected > 0 {
 		relayInfo = fmt.Sprintf("  relayed=%d(%dB,drop=%d)", s.RelayedPackets, s.RelayedBytes, s.RelayRejected)
 	}
-	fmt.Printf("\n%s  %s  udp=%s  tcp=%s  nat=%s%s\n", s.Name, s.PubKey, s.WAN, s.TCP, s.Mapping, relayInfo)
+	fmt.Printf("\n%s  %s  udp=%s  tcp=%s  nat=%s%s\n", s.Name, s.PubKey, dashEmpty(s.UDP), dashEmpty(s.TCP), s.Mapping, relayInfo)
 	if s.Oversize > 0 {
 		fmt.Printf("dropped %d oversize datagram(s)\n", s.Oversize)
 	}
