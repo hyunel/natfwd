@@ -58,6 +58,7 @@ Download a prebuilt archive for Linux, Windows, or macOS from [Releases](https:/
 ```sh
 # Container (linux/amd64, linux/arm64)
 docker pull ghcr.io/hyunel/natfwd:latest
+alias natfwd='docker run --rm -v "$PWD:/etc/natfwd" -w /etc/natfwd --network host ghcr.io/hyunel/natfwd:latest'
 
 # Or build from source
 go build -o natfwd ./cmd/natfwd
@@ -155,6 +156,31 @@ Start both peers:
 natfwd node -c node-b.toml
 natfwd node -c node-a.toml --status-every 5s
 ```
+
+<details>
+<summary>Deploy with Docker Compose</summary>
+
+On Linux, `network_mode: host` lets NATFwd punch directly from host interfaces and reach `127.0.0.1` targets without container NAT:
+
+```yaml
+# compose.yaml (use ["hub", "-c", "hub.toml"] on a rendezvous hub host)
+services:
+  natfwd:
+    image: ghcr.io/hyunel/natfwd:latest
+    command: ["node", "-c", "node-a.toml"]
+    network_mode: host
+    working_dir: /etc/natfwd
+    volumes:
+      - ./:/etc/natfwd
+    restart: unless-stopped
+```
+
+```sh
+docker compose run --rm natfwd keygen --out node-a.key  # generate keypair
+docker compose up -d                                    # start after editing node-a.toml
+```
+
+</details>
 
 ### 5. Diagnose & Benchmark
 
