@@ -8,19 +8,23 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/hyunel/natfwd/internal/transport"
 	"github.com/hyunel/natfwd/internal/wire"
 )
 
 const PredictionLimit = 256
 
-// LocalCandidates enumerates local NIC host candidates for port, prioritizing physical adapters.
-func LocalCandidates(port uint16) []wire.Candidate {
+// LocalCandidates enumerates local NIC host candidates for port, optionally scoped to ifaceName.
+func LocalCandidates(port uint16, ifaceName string) []wire.Candidate {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil
 	}
 	var primary, secondary []wire.Candidate
 	for _, iface := range ifaces {
+		if ifaceName != "" && iface.Name != ifaceName {
+			continue
+		}
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
@@ -274,27 +278,31 @@ func (t *Tracker) candidatePriority(tr wire.Transport, origin wire.Origin, local
 
 // BuildChecklist builds a deduplicated, RFC 8445 priority-ordered checklist of candidate pairs.
 func (t *Tracker) BuildChecklist(
-	locals []netip.AddrPort,
+	locals []transport.BindSpec,
 	remotes []wire.Candidate,
-	transport wire.Transport,
-	reaches func(netip.Addr, netip.Addr) bool,
+	tr wire.Transport,
 ) []CandidatePair {
-	if !t.Allows(transport) {
+	if !t.Allows(tr) {
 		return nil
 	}
 	seen := make(map[wire.PathKey]struct{}, len(locals)*len(remotes))
 	out := make([]CandidatePair, 0, len(locals)*len(remotes))
 	for ri, c := range remotes {
 		c = c.Normalize()
-		if c.Transport != transport || !c.Valid() {
+		if c.Transport != tr || !c.Valid() {
 			continue
 		}
-		rPref := t.candidatePriority(transport, c.Origin, ri)
+		rBase := t.candidatePriority(tr, c.Origin, ri)
 		for li, local := range locals {
-			if !local.IsValid() || (reaches != nil && !reaches(local.Addr(), c.Endpoint.Addr())) {
+			if !local.Addr.IsValid() || !local.Reaches(c.Endpoint.Addr()) {
 				continue
 			}
-			pk := wire.PathKey{Transport: transport, Local: local, Remote: c.Endpoint}.Normalize()
+			pk := wire.PathKey{
+				Transport: tr,
+				Local:     local.Addr,
+				Remote:    c.Endpoint,
+				Iface:     local.Iface,
+			}.Normalize()
 			if !t.pathAllowed(pk) {
 				continue
 			}
@@ -304,7 +312,8 @@ func (t *Tracker) BuildChecklist(
 			seen[pk] = struct{}{}
 			prio, _, _ := t.pathPriorityWeight(pk)
 			tierBonus := uint32(max(0, 16-prio)) << 8
-			lPref := t.candidatePriority(transport, wire.OriginHost, li) | tierBonus
+			lPref := t.candidatePriority(tr, wire.OriginHost, li) | tierBonus
+			rPref := rBase | tierBonus
 			out = append(out, CandidatePair{
 				Path:     pk,
 				Origin:   c.Origin,

@@ -3,13 +3,11 @@ package node
 import (
 	"bytes"
 	"fmt"
-	"net/netip"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/hyunel/natfwd/internal/p2p"
-	"github.com/hyunel/natfwd/internal/transport"
 	"github.com/hyunel/natfwd/internal/wire"
 )
 
@@ -68,10 +66,11 @@ func (s *Session) needsUDPPunch() bool {
 		return false
 	}
 	snaps := s.tracker.SnapshotPaths()
-	for _, g := range s.node.mux.wanGroups {
+	for gi, g := range s.node.mux.wanGroups {
 		reachesRemote := false
 		for _, rc := range s.remoteCandidates {
-			if rc.Transport == wire.TransportUDP && transport.Reaches(g.local.Addr(), rc.Endpoint.Addr()) {
+			if rc.Transport == wire.TransportUDP && g.bind.Reaches(rc.Endpoint.Addr()) &&
+				s.tracker.AllowsPath(s.node.mux.udpPath(gi, rc.Endpoint)) {
 				reachesRemote = true
 				break
 			}
@@ -81,7 +80,7 @@ func (s *Session) needsUDPPunch() bool {
 		}
 		hasGroup := false
 		for _, ps := range snaps {
-			if ps.Path.Transport == wire.TransportUDP && ps.Path.Local == g.local &&
+			if ps.Path.Transport == wire.TransportUDP && g.bind.MatchesSocket(ps.Path.Local, ps.Path.Remote, ps.Path.Iface) &&
 				(ps.State == p2p.PathActive || ps.State == p2p.PathStandby) {
 				hasGroup = true
 				break
@@ -421,11 +420,11 @@ func (s *Session) beginPunching(now time.Time) {
 }
 
 func (s *Session) fireUDPPunchesOnly(candidates []wire.Candidate) []wire.PathKey {
-	checklist := s.tracker.BuildChecklist(s.node.mux.wanLocalAddrs(), candidates, wire.TransportUDP, transport.Reaches)
+	checklist := s.tracker.BuildChecklist(s.node.mux.wanBindSpecs(), candidates, wire.TransportUDP)
 	punch := &wire.Punch{Nonce: s.nonce}
 	sent := make([]wire.PathKey, 0, len(checklist))
 	for _, pair := range checklist {
-		s.sendHandshakeRequest(pair.Path.Local, pair.Path.Remote, s.sid, punch)
+		s.sendHandshakeRequest(pair.Path, s.sid, punch)
 		sent = append(sent, pair.Path)
 	}
 	return sent
@@ -541,7 +540,7 @@ func (s *Session) onPunch(path wire.PathKey, sid wire.SessionID, p *wire.Punch, 
 		if !s.pipe.Protector().AcceptsHandshakeRequest(handshake) {
 			return
 		}
-		s.sendHandshakeResponse(path.Local, path.Remote, sid, &wire.PunchAck{Nonce: p.Nonce}, handshake)
+		s.sendHandshakeResponse(path, sid, &wire.PunchAck{Nonce: p.Nonce}, handshake)
 	} else {
 		s.sendControlPath(path, sid, &wire.PunchAck{Nonce: p.Nonce})
 	}
@@ -592,34 +591,34 @@ func (s *Session) onRelayPrefixDown(prefix wire.RelayChain, finalHop bool, now t
 
 func (s *Session) bindUDPEndpoint(path wire.PathKey) {
 	if path.Transport == wire.TransportUDP {
-		gi := s.node.mux.wanGroupIndex(path.Local)
+		gi := s.node.mux.wanGroupIndex(path)
 		s.node.endpoints.Add(gi, path.Remote, s)
 	}
 }
 
 func (s *Session) unbindUDPEndpoint(path wire.PathKey) {
 	if path.Transport == wire.TransportUDP {
-		gi := s.node.mux.wanGroupIndex(path.Local)
+		gi := s.node.mux.wanGroupIndex(path)
 		s.node.endpoints.Remove(gi, path.Remote, s)
 	}
 }
 
-func (s *Session) sendHandshakeRequest(local, dst netip.AddrPort, sid wire.SessionID, body *wire.Punch) {
+func (s *Session) sendHandshakeRequest(path wire.PathKey, sid wire.SessionID, body *wire.Punch) {
 	out, err := s.seal(nil, sid, body)
 	if err != nil {
 		s.log.Error("seal punch frame", "err", err)
 		return
 	}
-	s.node.mux.sendUDP(local, dst, s.pipe.Protector().WrapHandshakeRequest(nil, out))
+	s.node.mux.sendPathUDP(path, s.pipe.Protector().WrapHandshakeRequest(nil, out))
 }
 
-func (s *Session) sendHandshakeResponse(local, dst netip.AddrPort, sid wire.SessionID, body *wire.PunchAck, req wire.Handshake) {
+func (s *Session) sendHandshakeResponse(path wire.PathKey, sid wire.SessionID, body *wire.PunchAck, req wire.Handshake) {
 	out, err := s.seal(nil, sid, body)
 	if err != nil {
 		s.log.Error("seal punch_ack frame", "err", err)
 		return
 	}
-	s.node.mux.sendUDP(local, dst, s.pipe.Protector().WrapHandshakeResponse(nil, out, req))
+	s.node.mux.sendPathUDP(path, s.pipe.Protector().WrapHandshakeResponse(nil, out, req))
 }
 
 func (s *Session) sendPathProbe(probe p2p.Probe) {
@@ -639,7 +638,7 @@ func (s *Session) sendControlPath(path wire.PathKey, sid wire.SessionID, body wi
 			return
 		}
 		out = s.pipe.Protector().SealControl(nil, out)
-		s.node.mux.sendUDP(path.Local, path.Remote, out)
+		s.node.mux.sendPathUDP(path, out)
 	case wire.TransportTCP:
 		if s.node.mux.tcp == nil {
 			return

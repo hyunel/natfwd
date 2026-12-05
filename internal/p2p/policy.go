@@ -4,7 +4,9 @@ import (
 	"math"
 	"net/netip"
 	"slices"
+	"strings"
 
+	"github.com/hyunel/natfwd/internal/transport"
 	"github.com/hyunel/natfwd/internal/wire"
 )
 
@@ -17,7 +19,7 @@ const (
 // and optional relay chain (empty Relay with TransportRelay matches wildcard "*").
 type PathRule struct {
 	Transport wire.Transport
-	Bind      netip.AddrPort
+	Bind      transport.BindSpec
 	Relay     wire.RelayChain
 	Priority  uint8
 	Weight    uint8
@@ -55,14 +57,14 @@ func newRulePolicy(rules []PathRule, schedule wire.ScheduleMode, redundantPaths 
 	allowedDirect := make(map[wire.Transport]bool, 2)
 
 	for i, r := range rules {
-		if !r.Transport.Valid() {
+		if !r.Transport.Valid() || (r.Bind.Family != 0 && r.Bind.Family != 4 && r.Bind.Family != 6) {
 			continue
 		}
-		if r.Bind.IsValid() {
-			r.Bind = netip.AddrPortFrom(r.Bind.Addr().Unmap(), r.Bind.Port())
+		if r.Bind.Addr.IsValid() {
+			r.Bind.Addr = netip.AddrPortFrom(r.Bind.Addr.Addr().Unmap(), r.Bind.Addr.Port())
 		}
 		if r.Transport == wire.TransportRelay {
-			r.Bind = netip.AddrPort{}
+			r.Bind = transport.BindSpec{}
 			if r.Relay.Len > 0 {
 				r.Relay = r.Relay.Normalize()
 				if !r.Relay.Valid() {
@@ -73,6 +75,7 @@ func newRulePolicy(rules []PathRule, schedule wire.ScheduleMode, redundantPaths 
 			}
 		} else {
 			r.Relay = wire.RelayChain{}
+			r.Bind.Iface = strings.TrimSpace(r.Bind.Iface)
 			allowedDirect[r.Transport] = true
 		}
 		if r.Priority == 0 {
@@ -210,39 +213,17 @@ func (p *transportPolicy) matchPath(pk wire.PathKey) (prio int, weight int, ok b
 		if !p.allowedDirect[pk.Transport] {
 			return 0, 0, false
 		}
-		bestSpecPrio, bestSpecWeight, foundSpec := 0, 0, false
-		bestWildPrio, bestWildWeight, foundWild := 0, 0, false
+		bestPrio, bestWeight, bestSpec, found := 0, 0, -1, false
 		for _, r := range p.rules {
 			if r.Transport != pk.Transport {
 				continue
 			}
-			if r.Bind.IsValid() {
-				if !pk.Local.IsValid() {
-					if !foundWild || int(r.Priority) < bestWildPrio {
-						bestWildPrio, bestWildWeight, foundWild = int(r.Priority), int(r.Weight), true
-					}
-					continue
-				}
-				matched := false
-				if r.Bind.Port() == 0 {
-					matched = pk.Local.Addr() == r.Bind.Addr()
-				} else {
-					matched = pk.Local == r.Bind
-				}
-				if matched && (!foundSpec || int(r.Priority) < bestSpecPrio) {
-					bestSpecPrio, bestSpecWeight, foundSpec = int(r.Priority), int(r.Weight), true
-				}
-			} else if !foundWild || int(r.Priority) < bestWildPrio {
-				bestWildPrio, bestWildWeight, foundWild = int(r.Priority), int(r.Weight), true
+			spec, ok := r.Bind.MatchRule(pk.Local, pk.Remote, pk.Iface)
+			if ok && (!found || spec > bestSpec || (spec == bestSpec && int(r.Priority) < bestPrio)) {
+				bestPrio, bestWeight, bestSpec, found = int(r.Priority), int(r.Weight), spec, true
 			}
 		}
-		if foundSpec {
-			return bestSpecPrio, bestSpecWeight, true
-		}
-		if foundWild {
-			return bestWildPrio, bestWildWeight, true
-		}
-		return 0, 0, false
+		return bestPrio, bestWeight, found
 	}
 
 	if pk.Transport == wire.TransportRelay {
@@ -275,6 +256,10 @@ func (p *transportPolicy) matchPath(pk wire.PathKey) (prio int, weight int, ok b
 
 func (t *Tracker) Allows(tr wire.Transport) bool {
 	return slices.Contains(t.policy.Load().transports, tr)
+}
+
+func (t *Tracker) AllowsPath(pk wire.PathKey) bool {
+	return t.pathAllowed(pk.Normalize())
 }
 
 func (t *Tracker) Schedule() wire.ScheduleMode {

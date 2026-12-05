@@ -2,9 +2,6 @@
 name = "node-b"
 key_file = "/etc/natfwd/node.key"
 
-[wan]
-bind = "[::]:0"
-
 [[hub]]
 addrs = ["203.0.113.10:10000", "203.0.113.10:10001"]
 pubkey = "REPLACE_WITH_HUB_PUBLIC_KEY"

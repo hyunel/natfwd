@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	DefaultWANBind      = "[::]:0"
+	DefaultBind         = "[::]:0"
 	DefaultBatch        = transport.DefaultBatch
 	DefaultReaders      = 0
 	DefaultRcvBuf       = 4 << 20
@@ -46,7 +46,7 @@ func (f ForwardConfig) EffectiveProto() wire.Transport {
 
 type PathConfig struct {
 	Transport wire.Transport
-	Bind      netip.AddrPort
+	Bind      transport.BindSpec
 	Obfs      wire.ObfsConfig
 	Relay     wire.RelayChain
 	Wildcard  bool // true when via = ["*"]
@@ -99,7 +99,7 @@ type Config struct {
 	Name       string
 	PrivateKey *wire.PrivateKey
 	Hubs       []hub.Target
-	WANBinds   []netip.AddrPort
+	WANBinds   []transport.BindSpec
 	Peers      []PeerConfig
 	Tuning     Tuning
 }
@@ -108,7 +108,7 @@ type Overrides struct {
 	Name    string
 	Key     string
 	KeyFile string
-	WANBind string
+	Bind    string
 	HubAddr string
 }
 
@@ -117,15 +117,12 @@ type rawNodeFile struct {
 		Name    string `toml:"name"`
 		KeyFile string `toml:"key_file"`
 		Key     string `toml:"key"`
+		Bind    string `toml:"bind"`
 	} `toml:"node"`
 	Hub []struct {
 		Addrs  []string `toml:"addrs"`
 		PubKey string   `toml:"pubkey"`
 	} `toml:"hub"`
-	WAN struct {
-		Bind  string   `toml:"bind"`
-		Binds []string `toml:"binds"`
-	} `toml:"wan"`
 	Peer   []rawPeer `toml:"peer"`
 	Tuning rawTuning `toml:"tuning"`
 }
@@ -188,9 +185,8 @@ func LoadConfig(path string, ov Overrides) (*Config, error) {
 	} else if ov.KeyFile != "" {
 		raw.Node.Key, raw.Node.KeyFile = "", ov.KeyFile
 	}
-	if ov.WANBind != "" {
-		raw.WAN.Bind = ov.WANBind
-		raw.WAN.Binds = nil
+	if ov.Bind != "" {
+		raw.Node.Bind = ov.Bind
 	}
 	if ov.HubAddr != "" {
 		if len(raw.Hub) == 0 {
@@ -219,32 +215,13 @@ func resolveNode(raw *rawNodeFile) (*Config, error) {
 		n.Name = selfPub.Short()
 	}
 
-	if len(raw.WAN.Binds) > 0 {
-		if raw.WAN.Bind != "" {
-			return nil, errors.New("node config: wan.bind and wan.binds are mutually exclusive")
-		}
-		seenBind := make(map[netip.AddrPort]bool, len(raw.WAN.Binds))
-		for i, b := range raw.WAN.Binds {
-			ap, err := transport.ResolveAddrPort(b)
-			if err != nil {
-				return nil, fmt.Errorf("node config: wan.binds[%d]: %w", i, err)
-			}
-			if ap.Port() != 0 && seenBind[ap] {
-				return nil, fmt.Errorf("node config: wan.binds[%d]: duplicate bind %s", i, ap)
-			}
-			seenBind[ap] = true
-			n.WANBinds = append(n.WANBinds, ap)
-		}
-	} else {
-		wanBind := raw.WAN.Bind
-		if wanBind == "" {
-			wanBind = DefaultWANBind
-		}
-		ap, err := transport.ResolveAddrPort(wanBind)
+	var defaultBind transport.BindSpec
+	explicitDefault := raw.Node.Bind != ""
+	if explicitDefault {
+		defaultBind, err = transport.ResolveBind(raw.Node.Bind)
 		if err != nil {
-			return nil, fmt.Errorf("node config: wan.bind: %w", err)
+			return nil, fmt.Errorf("node config: node.bind: %w", err)
 		}
-		n.WANBinds = []netip.AddrPort{ap}
 	}
 
 	seenHub := map[wire.PublicKey]bool{}
@@ -285,7 +262,7 @@ func resolveNode(raw *rawNodeFile) (*Config, error) {
 	seenListen := map[listenSlot]bool{}
 	peerByID := map[wire.KeyID]bool{}
 	for i, p := range raw.Peer {
-		peer, err := resolvePeer(i, p, n.WANBinds, seenListen)
+		peer, err := resolvePeer(i, p, seenListen)
 		if err != nil {
 			return nil, err
 		}
@@ -359,6 +336,11 @@ func resolveNode(raw *rawNodeFile) (*Config, error) {
 			pc.Relay = chain
 			pc.rawVia = nil
 		}
+	}
+
+	n.WANBinds, err = deriveWANBinds(defaultBind, explicitDefault, n.Peers)
+	if err != nil {
+		return nil, err
 	}
 
 	n.Tuning, err = resolveTuning(raw.Tuning)
@@ -494,7 +476,7 @@ type listenSlot struct {
 	addr  netip.AddrPort
 }
 
-func resolvePeer(i int, p rawPeer, wanBinds []netip.AddrPort, seenListen map[listenSlot]bool) (*PeerConfig, error) {
+func resolvePeer(i int, p rawPeer, seenListen map[listenSlot]bool) (*PeerConfig, error) {
 	pub, err := wire.ParsePublicKey(p.PubKey)
 	if err != nil {
 		return nil, fmt.Errorf("node config: peer[%d].pubkey: %w", i, err)
@@ -525,7 +507,7 @@ func resolvePeer(i int, p rawPeer, wanBinds []netip.AddrPort, seenListen map[lis
 	if peer.Name == "" {
 		peer.Name = pub.Short()
 	}
-	peer.Paths, err = resolvePaths(p.Paths, wanBinds)
+	peer.Paths, err = resolvePaths(p.Paths)
 	if err != nil {
 		return nil, fmt.Errorf("node config: peer[%d].paths: %w", i, err)
 	}
@@ -590,7 +572,7 @@ func resolvePeer(i int, p rawPeer, wanBinds []netip.AddrPort, seenListen map[lis
 	return peer, nil
 }
 
-func resolvePaths(raw []rawPath, wanBinds []netip.AddrPort) ([]PathConfig, error) {
+func resolvePaths(raw []rawPath) ([]PathConfig, error) {
 	if len(raw) == 0 {
 		return []PathConfig{
 			{Transport: wire.TransportUDP, Weight: 1},
@@ -599,7 +581,7 @@ func resolvePaths(raw []rawPath, wanBinds []netip.AddrPort) ([]PathConfig, error
 	}
 	type directSlot struct {
 		tr   wire.Transport
-		bind netip.AddrPort
+		bind transport.BindSpec
 	}
 	seenDirect := make(map[directSlot]bool, len(raw))
 	mergedObfs := make(map[wire.Transport]wire.ObfsConfig, 2)
@@ -649,21 +631,17 @@ func resolvePaths(raw []rawPath, wanBinds []netip.AddrPort) ([]PathConfig, error
 			return nil, fmt.Errorf("[%d].transport: %q is not udp, tcp, or relay", i, entry.Transport)
 		}
 
-		var bind netip.AddrPort
+		var bind transport.BindSpec
 		if strings.TrimSpace(entry.Bind) != "" {
 			var err error
-			bind, err = transport.ResolveAddrPort(entry.Bind)
+			bind, err = transport.ResolveBind(entry.Bind)
 			if err != nil {
 				return nil, fmt.Errorf("[%d].bind: %w", i, err)
-			}
-			bind = netip.AddrPortFrom(bind.Addr().Unmap(), bind.Port())
-			if !matchesConfiguredWAN(bind, wanBinds) {
-				return nil, fmt.Errorf("[%d].bind: %s does not match any configured wan bind", i, bind)
 			}
 		}
 		slot := directSlot{tr: tr, bind: bind}
 		if seenDirect[slot] {
-			return nil, fmt.Errorf("[%d]: duplicate %s path for bind %s", i, tr, bind)
+			return nil, fmt.Errorf("[%d]: duplicate %s path for bind %q", i, tr, entry.Bind)
 		}
 		seenDirect[slot] = true
 
@@ -710,26 +688,77 @@ func resolvePaths(raw []rawPath, wanBinds []netip.AddrPort) ([]PathConfig, error
 	return out, nil
 }
 
-func matchesConfiguredWAN(bind netip.AddrPort, wanBinds []netip.AddrPort) bool {
-	if len(wanBinds) == 0 {
-		return true
-	}
-	for _, wb := range wanBinds {
-		wb = netip.AddrPortFrom(wb.Addr().Unmap(), wb.Port())
-		if wb.Addr().IsUnspecified() {
-			if wb.Port() == 0 || bind.Port() == 0 || wb.Port() == bind.Port() {
-				return true
+func deriveWANBinds(defaultBind transport.BindSpec, explicitDefault bool, peers []PeerConfig) ([]transport.BindSpec, error) {
+	var binds []transport.BindSpec
+	addOrMerge := func(spec transport.BindSpec) {
+		for i, existing := range binds {
+			if existing == spec {
+				return
 			}
-			continue
+			// Merge unspecified binds on the same interface and port (e.g. eth0/ipv6 + eth0/ipv4 -> dual-stack eth0).
+			if existing.Iface == spec.Iface && existing.Addr.Addr().IsUnspecified() && spec.Addr.Addr().IsUnspecified() && existing.Addr.Port() == spec.Addr.Port() {
+				if existing.Family != spec.Family {
+					binds[i].Family = 0
+					binds[i].Addr = netip.AddrPortFrom(netip.IPv6Unspecified(), existing.Addr.Port())
+				}
+				return
+			}
+			// Share a concrete-IP socket when one bind omits the port.
+			if existing.Iface == spec.Iface && !existing.Addr.Addr().IsUnspecified() && existing.Addr.Addr() == spec.Addr.Addr() {
+				if spec.Addr.Port() == 0 {
+					return
+				}
+				if existing.Addr.Port() == 0 {
+					binds[i].Addr = spec.Addr
+					return
+				}
+			}
 		}
-		if wb.Addr() != bind.Addr() {
-			continue
-		}
-		if wb.Port() == 0 || bind.Port() == 0 || wb.Port() == bind.Port() {
-			return true
+		binds = append(binds, spec)
+	}
+
+	if explicitDefault {
+		addOrMerge(defaultBind)
+	}
+
+	needsDefault := len(peers) == 0
+	var defaultFam uint8
+	seenWildcardFam := false
+	for pi, peer := range peers {
+		for pj, p := range peer.Paths {
+			if !p.Transport.IsDirect() {
+				continue
+			}
+			b := p.Bind
+			isDedicated := b.Iface != "" || (b.Addr.IsValid() && (!b.Addr.Addr().IsUnspecified() || b.Addr.Port() != 0))
+			if isDedicated {
+				addOrMerge(b)
+				continue
+			}
+			if explicitDefault && defaultBind.Family != 0 && b.Family != 0 && defaultBind.Family != b.Family {
+				return nil, fmt.Errorf("node config: peer[%d].paths[%d].bind: %s conflicts with node.bind %s", pi, pj, b, defaultBind)
+			}
+			needsDefault = true
+			if !seenWildcardFam {
+				defaultFam = b.Family
+				seenWildcardFam = true
+			} else if defaultFam != b.Family {
+				defaultFam = 0
+			}
 		}
 	}
-	return false
+
+	if len(binds) == 0 {
+		needsDefault = true
+	}
+	if needsDefault && !explicitDefault {
+		addr := netip.IPv6Unspecified()
+		if defaultFam == 4 {
+			addr = netip.IPv4Unspecified()
+		}
+		addOrMerge(transport.BindSpec{Addr: netip.AddrPortFrom(addr, 0), Family: defaultFam})
+	}
+	return binds, nil
 }
 
 func checkPrioWeight(idx, priority, weight int) (uint8, uint8, error) {

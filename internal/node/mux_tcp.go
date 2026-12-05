@@ -83,16 +83,21 @@ type tcpAttempt struct {
 	activeDials atomic.Int32
 }
 
+type boundTCPListener struct {
+	transport.Listener
+	iface string
+}
+
 // tcpPool manages peer TCP listeners, simultaneous-open hole punching, and framed peer connections.
 type tcpPool struct {
 	node  *Node
-	bind  netip.AddrPort
-	binds []netip.AddrPort
+	bind  transport.BindSpec
+	binds []transport.BindSpec
 	opt   transport.Options
 
 	ctx       context.Context
 	cancel    context.CancelFunc
-	listeners []transport.Listener
+	listeners []boundTCPListener
 	wg        sync.WaitGroup
 	all       sync.Map
 	peers     sync.Map
@@ -105,7 +110,7 @@ type tcpPool struct {
 	pendingSlots chan struct{}
 }
 
-func newTCPPool(node *Node, binds []netip.AddrPort) (*tcpPool, error) {
+func newTCPPool(node *Node, binds []transport.BindSpec) (*tcpPool, error) {
 	opt := transport.Options{
 		RcvBuf:       node.cfg.Tuning.RcvBuf,
 		SndBuf:       node.cfg.Tuning.SndBuf,
@@ -113,18 +118,27 @@ func newTCPPool(node *Node, binds []netip.AddrPort) (*tcpPool, error) {
 		MaxDatagram:  tunnel.MaxWireDatagram,
 		StreamServer: wire.TCPServerWithKey(node.key.Public()),
 	}
-	var listeners []transport.Listener
-	resolved := make([]netip.AddrPort, 0, len(binds))
+	var listeners []boundTCPListener
+	resolved := make([]transport.BindSpec, 0, len(binds))
 	for _, b := range binds {
-		ls, _, err := transport.ListenTCP(b, opt)
+		bOpt := opt
+		bOpt.Interface = b.Iface
+		bOpt.V6Only = b.Family == 6
+		ls, _, err := transport.ListenTCP(b.Addr, bOpt)
 		if err != nil {
 			for _, l := range listeners {
 				l.Close()
 			}
 			return nil, err
 		}
-		listeners = append(listeners, ls...)
-		resolved = append(resolved, netip.AddrPortFrom(b.Addr(), ls[0].LocalAddr().Port()))
+		for _, l := range ls {
+			listeners = append(listeners, boundTCPListener{Listener: l, iface: b.Iface})
+		}
+		resolved = append(resolved, transport.BindSpec{
+			Addr:   netip.AddrPortFrom(b.Addr.Addr(), ls[0].LocalAddr().Port()),
+			Iface:  b.Iface,
+			Family: b.Family,
+		})
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &tcpPool{
@@ -175,7 +189,7 @@ func (t *tcpPool) notifyReflectionChange() {
 	}
 }
 
-func (t *tcpPool) acceptLoop(listener transport.Listener) {
+func (t *tcpPool) acceptLoop(listener boundTCPListener) {
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -193,7 +207,7 @@ func (t *tcpPool) acceptLoop(listener transport.Listener) {
 		t.all.Store(conn, struct{}{})
 		t.wg.Go(func() {
 			defer t.all.Delete(conn)
-			peer := t.newPeerConn(conn, false, nil)
+			peer := t.newPeerConn(conn, false, nil, listener.iface)
 			t.peers.Store(peer, struct{}{})
 			defer t.peers.Delete(peer)
 			t.servePeer(peer)
@@ -201,7 +215,7 @@ func (t *tcpPool) acceptLoop(listener transport.Listener) {
 	}
 }
 
-func (t *tcpPool) newPeerConn(conn transport.Conn, outbound bool, expected *Session) *tcpPeerConn {
+func (t *tcpPool) newPeerConn(conn transport.Conn, outbound bool, expected *Session, iface string) *tcpPeerConn {
 	return &tcpPeerConn{
 		conn: conn,
 		data: conn.NewWriter(),
@@ -209,6 +223,7 @@ func (t *tcpPool) newPeerConn(conn transport.Conn, outbound bool, expected *Sess
 			Transport: wire.TransportTCP,
 			Local:     conn.LocalAddr(),
 			Remote:    conn.RemoteAddr(),
+			Iface:     iface,
 		}.Normalize(),
 		outbound: outbound,
 		expected: expected,
@@ -261,7 +276,7 @@ func (t *tcpPool) upgradeCandidates(session *Session, candidates []wire.Candidat
 }
 
 func (t *tcpPool) dialCandidates(session *Session, candidates []wire.Candidate) int {
-	checklist := session.tracker.BuildChecklist(t.binds, candidates, wire.TransportTCP, transport.Reaches)
+	checklist := session.tracker.BuildChecklist(t.binds, candidates, wire.TransportTCP)
 	t.mu.Lock()
 	attempt := t.attempts[session]
 	if attempt == nil {
@@ -276,7 +291,8 @@ func (t *tcpPool) dialCandidates(session *Session, candidates []wire.Candidate) 
 			break
 		}
 		norm := pair.Path.Normalize()
-		if existing != nil && existing[norm] != nil && session.tracker.IsPathUsable(norm) {
+		spec := t.findBindSpec(norm)
+		if t.hasUsableConnLocked(session, existing, spec, norm.Remote) {
 			continue
 		}
 		if attempt.seen[pair.Path] {
@@ -289,19 +305,48 @@ func (t *tcpPool) dialCandidates(session *Session, candidates []wire.Candidate) 
 	t.mu.Unlock()
 
 	for _, pair := range pairs {
-		local, remote := pair.Path.Local, pair.Path.Remote
+		spec := t.findBindSpec(pair.Path)
+		remote := pair.Path.Remote
 		predicted := pair.Origin == wire.OriginPredicted
 		attempt.activeDials.Add(1)
 		t.wg.Go(func() {
 			defer attempt.activeDials.Add(-1)
-			t.dialCandidate(session, attempt, local, remote, predicted)
+			t.dialCandidate(session, attempt, spec, remote, predicted)
 		})
 	}
 	session.tracker.RecordAttempts(paths)
 	return len(paths)
 }
 
-func (t *tcpPool) dialCandidate(session *Session, attempt *tcpAttempt, local, remote netip.AddrPort, predicted bool) {
+func (t *tcpPool) findBindSpec(path wire.PathKey) transport.BindSpec {
+	for _, b := range t.binds {
+		if b.Iface == path.Iface && b.Addr == path.Local && b.Reaches(path.Remote.Addr()) {
+			return b
+		}
+	}
+	for _, b := range t.binds {
+		if b.MatchesSocket(path.Local, path.Remote, path.Iface) {
+			return b
+		}
+	}
+	return transport.BindSpec{Addr: path.Local, Iface: path.Iface}
+}
+
+func (t *tcpPool) hasUsableConnLocked(
+	session *Session,
+	existing map[wire.PathKey]*tcpPeerConn,
+	spec transport.BindSpec,
+	remote netip.AddrPort,
+) bool {
+	for pk, conn := range existing {
+		if conn != nil && pk.Remote == remote && spec.MatchesSocket(pk.Local, pk.Remote, pk.Iface) && session.tracker.IsPathUsable(pk) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *tcpPool) dialCandidate(session *Session, attempt *tcpAttempt, local transport.BindSpec, remote netip.AddrPort, predicted bool) {
 	deadline := boundedDouble(t.node.cfg.Tuning.PunchTimeout, 6*time.Second, 30*time.Second)
 	if predicted {
 		deadline = min(deadline, 1500*time.Millisecond)
@@ -317,12 +362,14 @@ func (t *tcpPool) dialCandidate(session *Session, attempt *tcpAttempt, local, re
 			return
 		}
 		opt := t.opt
+		opt.Interface = local.Iface
+		opt.V6Only = local.Family == 6
 		opt.StreamClient = wire.TCPClient(attempt.obfs, session.node.key.Public(), session.peer.PubKey)
-		conn, err := transport.DialTCP(ctx, local, remote, opt)
+		conn, err := transport.DialTCP(ctx, local.Addr, remote, opt)
 		<-t.dialSlots
 
 		if err == nil {
-			t.handleDialedConn(ctx, session, attempt, remote, conn)
+			t.handleDialedConn(ctx, session, attempt, local.Iface, remote, conn)
 			return
 		}
 		if predicted || ctx.Err() != nil {
@@ -344,6 +391,7 @@ func (t *tcpPool) handleDialedConn(
 	ctx context.Context,
 	session *Session,
 	attempt *tcpAttempt,
+	iface string,
 	remote netip.AddrPort,
 	conn transport.Conn,
 ) {
@@ -354,7 +402,7 @@ func (t *tcpPool) handleDialedConn(
 	t.all.Store(conn, struct{}{})
 	defer t.all.Delete(conn)
 
-	peer := t.newPeerConn(conn, true, session)
+	peer := t.newPeerConn(conn, true, session, iface)
 	if !peer.path.Valid() {
 		conn.Close()
 		return

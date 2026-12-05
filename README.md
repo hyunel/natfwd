@@ -222,17 +222,14 @@ paths = [
 Bind multiple local interfaces and select any scheduling mode:
 
 ```toml
-[wan]
-binds = ["192.168.1.10:0", "192.168.2.10:0"]
-
 [[peer]]
 name = "studio"
 pubkey = "<STUDIO_PUBLIC_KEY>"
 multipath = "redundant"
 redundant_paths = 2
 paths = [
-  { transport = "udp", bind = "192.168.1.10:0", obfuscate = "stun", priority = 1 },
-  { transport = "udp", bind = "192.168.2.10:0", obfuscate = "stun", priority = 1 },
+  { transport = "udp", bind = "eth0", obfuscate = "stun", priority = 1 },
+  { transport = "udp", bind = "eth1", obfuscate = "stun", priority = 1 },
 ]
 ```
 

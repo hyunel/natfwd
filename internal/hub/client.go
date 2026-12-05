@@ -200,11 +200,11 @@ func (c *Client) IsHub(id wire.KeyID) bool {
 	return ok
 }
 
-func (c *Client) RestrictToLocals(locals []netip.Addr) error {
+func (c *Client) RestrictToBinds(binds []transport.BindSpec) error {
 	for _, h := range c.links {
 		h.addrs = slices.DeleteFunc(slices.Clone(h.addrs), func(a netip.AddrPort) bool {
-			for _, l := range locals {
-				if transport.Reaches(l, a.Addr()) {
+			for _, b := range binds {
+				if b.Reaches(a.Addr()) {
 					return false
 				}
 			}
@@ -221,8 +221,8 @@ func (c *Client) RestrictToLocals(locals []netip.Addr) error {
 func (c *Client) Tick(
 	now time.Time,
 	keepalive time.Duration,
-	wanLocals []netip.AddrPort,
-	sendUDP func(local, dst netip.AddrPort, payload []byte),
+	wanBinds []transport.BindSpec,
+	sendGroupUDP func(group int, dst netip.AddrPort, payload []byte),
 ) []wire.Transport {
 	var expired []wire.Transport
 	for _, h := range c.links {
@@ -242,11 +242,11 @@ func (c *Client) Tick(
 			body = &wire.Register{PubKey: c.key.Public()}
 		}
 		for _, addr := range h.addrs {
-			for _, local := range wanLocals {
-				if transport.Reaches(local.Addr(), addr.Addr()) {
+			for gi, local := range wanBinds {
+				if local.Reaches(addr.Addr()) {
 					out, err := c.sealer.Seal(nil, &h.keys.Send, wire.SessionID{}, h.nextCounter(), body)
 					if err == nil {
-						sendUDP(local, addr, out)
+						sendGroupUDP(gi, addr, out)
 					}
 				}
 			}
@@ -309,17 +309,17 @@ func (c *Client) SendRelay(
 	peerID wire.KeyID,
 	sid wire.SessionID,
 	inner []byte,
-	wanLocals []netip.AddrPort,
-	sendUDP func(local, dst netip.AddrPort, payload []byte),
+	wanBinds []transport.BindSpec,
+	sendGroupUDP func(group int, dst netip.AddrPort, payload []byte),
 ) {
 	env := &wire.Relay{Peer: peerID, Inner: inner}
 	for _, h := range c.links {
 		for _, addr := range h.addrs {
-			for _, local := range wanLocals {
-				if transport.Reaches(local.Addr(), addr.Addr()) {
+			for gi, local := range wanBinds {
+				if local.Reaches(addr.Addr()) {
 					out, err := c.sealer.Seal(nil, &h.keys.Send, sid, h.nextCounter(), env)
 					if err == nil {
-						sendUDP(local, addr, out)
+						sendGroupUDP(gi, addr, out)
 					}
 				}
 			}
@@ -430,7 +430,7 @@ func (c *Client) AllRegisteredAbsent(absent map[wire.KeyID]bool) bool {
 // reachable hub address and waits briefly for initial reflections before returning.
 func (c *Client) StartTCPReflectors(
 	ctx context.Context,
-	binds []netip.AddrPort,
+	binds []transport.BindSpec,
 	opt transport.Options,
 	keepalive time.Duration,
 	onChanged func(),
@@ -438,15 +438,15 @@ func (c *Client) StartTCPReflectors(
 	type reflectJob struct {
 		hub   *hubLink
 		group int
-		local netip.AddrPort
+		bind  transport.BindSpec
 		via   netip.AddrPort
 	}
 	var jobs []reflectJob
 	for _, h := range c.links {
 		for _, via := range h.addrs {
-			for gi, local := range binds {
-				if transport.Reaches(local.Addr(), via.Addr()) {
-					jobs = append(jobs, reflectJob{hub: h, group: gi, local: local, via: via})
+			for gi, bind := range binds {
+				if bind.Reaches(via.Addr()) {
+					jobs = append(jobs, reflectJob{hub: h, group: gi, bind: bind, via: via})
 				}
 			}
 		}
@@ -454,7 +454,10 @@ func (c *Client) StartTCPReflectors(
 	initial := make(chan struct{}, len(jobs))
 	for _, job := range jobs {
 		c.tcpWG.Go(func() {
-			c.runTCPReflector(ctx, job.hub, job.group, job.local, job.via, opt, keepalive, onChanged, initial)
+			jobOpt := opt
+			jobOpt.Interface = job.bind.Iface
+			jobOpt.V6Only = job.bind.Family == 6
+			c.runTCPReflector(ctx, job.hub, job.group, job.bind.Addr, job.via, jobOpt, keepalive, onChanged, initial)
 		})
 	}
 	timer := time.NewTimer(1500 * time.Millisecond)
@@ -618,8 +621,7 @@ func (c *Client) reflectTCPOnce(
 
 type DiagnoseOptions struct {
 	PrivateKey *wire.PrivateKey
-	WANBind    netip.AddrPort
-	WANBinds   []netip.AddrPort
+	WANBinds   []transport.BindSpec
 	Hubs       []Target
 	Wait       time.Duration
 }
@@ -653,15 +655,18 @@ func Diagnose(opts DiagnoseOptions, observe func(p2p.Vantage)) (p2p.Diagnosis, e
 		return d, fmt.Errorf("diag: %w", err)
 	}
 
-	bind := opts.WANBind
+	var selected transport.BindSpec
+	if len(opts.WANBinds) > 0 {
+		selected = opts.WANBinds[0]
+	}
 	for _, cand := range opts.WANBinds {
-		if !cand.IsValid() {
+		if !cand.Addr.IsValid() {
 			continue
 		}
 		reachesAny := false
 		for _, h := range client.links {
 			for _, a := range h.addrs {
-				if transport.Reaches(cand.Addr(), a.Addr()) {
+				if cand.Reaches(a.Addr()) {
 					reachesAny = true
 					break
 				}
@@ -671,12 +676,14 @@ func Diagnose(opts DiagnoseOptions, observe func(p2p.Vantage)) (p2p.Diagnosis, e
 			}
 		}
 		if reachesAny {
-			bind = cand
+			selected = cand
 			break
 		}
 	}
 
-	conn, _, err := transport.ListenUDP(bind, transport.Options{
+	conn, _, err := transport.ListenUDP(selected.Addr, transport.Options{
+		Interface:   selected.Iface,
+		V6Only:      selected.Family == 6,
 		Batch:       8,
 		MaxDatagram: wire.MaxFrameSize,
 	})
@@ -685,8 +692,9 @@ func Diagnose(opts DiagnoseOptions, observe func(p2p.Vantage)) (p2p.Diagnosis, e
 	}
 	defer conn.Close()
 	d.WAN = conn.LocalAddr()
+	selected.Addr = d.WAN
 
-	if err := client.RestrictToLocals([]netip.Addr{d.WAN.Addr()}); err != nil {
+	if err := client.RestrictToBinds([]transport.BindSpec{selected}); err != nil {
 		return d, fmt.Errorf("diag: %w", err)
 	}
 	hubs := make([]*diagHub, len(client.links))

@@ -225,11 +225,12 @@ type PathKey struct {
 	Local     netip.AddrPort
 	Remote    netip.AddrPort
 	Relay     RelayChain
+	Iface     string
 }
 
 func (p PathKey) Valid() bool {
 	if p.Transport == TransportRelay {
-		return p.Relay.Valid() && !p.Local.IsValid() && !p.Remote.IsValid()
+		return p.Relay.Valid() && !p.Local.IsValid() && !p.Remote.IsValid() && p.Iface == ""
 	}
 	return p.Transport.IsDirect() && p.Relay.Len == 0 && p.Relay == (RelayChain{}) &&
 		p.Remote.IsValid() && p.Remote.Port() != 0 &&
@@ -266,7 +267,14 @@ func (p PathKey) String() string {
 		return "relay:" + p.Relay.String()
 	}
 	if p.Local.IsValid() {
-		return p.Transport.String() + ":" + p.Local.String() + "->" + p.Remote.String()
+		local := p.Local.String()
+		if p.Iface != "" {
+			local += "@" + p.Iface
+		}
+		return p.Transport.String() + ":" + local + "->" + p.Remote.String()
+	}
+	if p.Iface != "" {
+		return p.Transport.String() + ":@" + p.Iface + "->" + p.Remote.String()
 	}
 	return p.Transport.String() + ":" + p.Remote.String()
 }

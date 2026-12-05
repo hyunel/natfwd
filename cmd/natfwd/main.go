@@ -23,7 +23,7 @@ const usage = `natfwd - NAT traversal forwarding suite
 
 usage:
   natfwd hub    [-c FILE] [--bind ADDR,...] [--key-file FILE]
-  natfwd node   [-c FILE] [--wan-bind ADDR] [--hub ADDR,...] [--key-file FILE]
+  natfwd node   [-c FILE] [--bind ADDR] [--hub ADDR,...] [--key-file FILE]
   natfwd diag   [-c FILE] [--wait DURATION]
   natfwd bench  [-c FILE] --peer NAME [--duration DURATION] [--size BYTES]
   natfwd keygen [--out FILE]
@@ -104,13 +104,13 @@ func keyOverrides(envInline, envFile, cliFile string) (inline, file string) {
 	return inline, file
 }
 
-func nodeOverrides(cliKeyFile, cliName, cliWANBind, cliHubAddr string) node.Overrides {
+func nodeOverrides(cliKeyFile, cliName, cliBind, cliHubAddr string) node.Overrides {
 	inline, file := keyOverrides(os.Getenv("NATFWD_KEY"), os.Getenv("NATFWD_KEY_FILE"), cliKeyFile)
 	return node.Overrides{
 		Name:    lastSet(os.Getenv("NATFWD_NAME"), cliName),
 		Key:     inline,
 		KeyFile: file,
-		WANBind: lastSet(os.Getenv("NATFWD_WAN_BIND"), cliWANBind),
+		Bind:    lastSet(os.Getenv("NATFWD_BIND"), cliBind),
 		HubAddr: lastSet(os.Getenv("NATFWD_HUB_ADDR"), cliHubAddr),
 	}
 }
@@ -169,14 +169,14 @@ func runNode(args []string) error {
 	var c commonFlags
 	bindCommon(fs, &c)
 	name := fs.String("name", "", "override node name")
-	wanBind := fs.String("wan-bind", "", "override WAN socket address")
+	bind := fs.String("bind", "", "override default socket bind (IP[:port], interface, or ipv4/ipv6)")
 	hubAddr := fs.String("hub", "", "override hub addresses (comma-separated)")
 	status := fs.Duration("status-every", 0, "status print interval (0 disables)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	cfg, err := node.LoadConfig(c.configPath, nodeOverrides(c.keyFile, *name, *wanBind, *hubAddr))
+	cfg, err := node.LoadConfig(c.configPath, nodeOverrides(c.keyFile, *name, *bind, *hubAddr))
 	if err != nil {
 		return err
 	}
@@ -217,14 +217,14 @@ func runDiag(args []string) error {
 	fs := flag.NewFlagSet("diag", flag.ExitOnError)
 	var c commonFlags
 	bindCommon(fs, &c)
-	wanBind := fs.String("wan-bind", "", "override WAN socket address")
+	bind := fs.String("bind", "", "override default socket bind (IP[:port], interface, or ipv4/ipv6)")
 	hubAddr := fs.String("hub", "", "override hub addresses (comma-separated)")
 	wait := fs.Duration("wait", 5*time.Second, "wait duration for hub replies")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	cfg, err := node.LoadConfig(c.configPath, nodeOverrides(c.keyFile, "", *wanBind, *hubAddr))
+	cfg, err := node.LoadConfig(c.configPath, nodeOverrides(c.keyFile, "", *bind, *hubAddr))
 	if err != nil {
 		return err
 	}

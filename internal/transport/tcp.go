@@ -45,7 +45,7 @@ func ListenTCP(bind netip.AddrPort, opt Options) ([]Listener, Result, error) {
 	}
 	listeners := []Listener{first}
 
-	if bind.Addr().Is6() && bind.Addr().IsUnspecified() {
+	if !opt.V6Only && bind.Addr().Is6() && bind.Addr().IsUnspecified() {
 		v4 := netip.AddrPortFrom(netip.IPv4Unspecified(), first.local.Port())
 		second, _, err := listenTCP(v4, opt)
 		if err != nil {
@@ -59,8 +59,11 @@ func ListenTCP(bind netip.AddrPort, opt Options) ([]Listener, Result, error) {
 
 func listenTCP(bind netip.AddrPort, opt Options) (*tcpListener, Result, error) {
 	var res Result
+	netw := networkFor("tcp", bind.Addr(), false)
 	config := net.ListenConfig{
 		Control: socketControl(sockConfig{
+			family:    sockFamilyFor(netw),
+			iface:     opt.Interface,
 			rcvBuf:    opt.RcvBuf,
 			sndBuf:    opt.SndBuf,
 			reuseAddr: true,
@@ -69,7 +72,7 @@ func listenTCP(bind netip.AddrPort, opt Options) (*tcpListener, Result, error) {
 	}
 	raw, err := config.Listen(
 		context.Background(),
-		networkFor("tcp", bind.Addr(), false),
+		netw,
 		bind.String(),
 	)
 	if err != nil {
@@ -106,9 +109,12 @@ func DialTCP(
 		}
 	}
 	source := netip.AddrPortFrom(localAddr, local.Port())
+	netw := networkFor("tcp", remoteAddr, false)
 	dialer := net.Dialer{
 		LocalAddr: net.TCPAddrFromAddrPort(source),
 		Control: socketControl(sockConfig{
+			family:    sockFamilyFor(netw),
+			iface:     opt.Interface,
 			rcvBuf:    opt.RcvBuf,
 			sndBuf:    opt.SndBuf,
 			reuseAddr: true,
@@ -117,7 +123,7 @@ func DialTCP(
 	}
 	raw, err := dialer.DialContext(
 		ctx,
-		networkFor("tcp", remoteAddr, false),
+		netw,
 		netip.AddrPortFrom(remoteAddr, remote.Port()).String(),
 	)
 	if err != nil {

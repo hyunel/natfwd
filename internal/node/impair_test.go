@@ -274,13 +274,13 @@ func startImpairedPair(
 	}
 	listenA := freeUDPInPkg(t)
 
-	bindsA := make([]netip.AddrPort, wanCountA)
+	bindsA := make([]transport.BindSpec, wanCountA)
 	for i := range bindsA {
-		bindsA[i] = netip.MustParseAddrPort("127.0.0.1:0")
+		bindsA[i] = transport.BindAddr(netip.MustParseAddrPort("127.0.0.1:0"))
 	}
-	bindsB := make([]netip.AddrPort, wanCountB)
+	bindsB := make([]transport.BindSpec, wanCountB)
 	for i := range bindsB {
-		bindsB[i] = netip.MustParseAddrPort("127.0.0.1:0")
+		bindsB[i] = transport.BindAddr(netip.MustParseAddrPort("127.0.0.1:0"))
 	}
 
 	cfgA := &Config{
@@ -900,7 +900,7 @@ func TestFeature_ACLRefusalAndPartialForwarding(t *testing.T) {
 	}
 	tuning := Tuning{Batch: 16, Readers: 1, RcvBuf: 1 << 20, SndBuf: 1 << 20, Keepalive: 1 * time.Second, PunchTimeout: 2 * time.Second}
 	paths := []PathConfig{{Transport: wire.TransportUDP, Weight: 1}}
-	bind := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
+	bind := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"))
 	hubs := []hub.Target{{Addrs: hubAddrs, PubKey: hk.Public()}}
 
 	nA, err := New(&Config{
@@ -967,7 +967,7 @@ func TestFeature_BidirectionalMultiRuleAndTCPBench(t *testing.T) {
 
 	tuning := Tuning{Batch: 16, Readers: 1, RcvBuf: 1 << 20, SndBuf: 1 << 20, Keepalive: 1 * time.Second, PunchTimeout: 2 * time.Second}
 	paths := []PathConfig{{Transport: wire.TransportTCP, Obfs: wire.ObfsConfig{Mode: wire.ObfsTLS, Host: "bi.example.com:443"}, Weight: 1}}
-	bind := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
+	bind := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"))
 	hubs := []hub.Target{{Addrs: hubAddrs, PubKey: hk.Public()}}
 
 	nA, err := New(&Config{
@@ -1050,7 +1050,7 @@ func TestFeature_MultiHubFailoverAndPeerRestart(t *testing.T) {
 	listenA := freeUDPInPkg(t)
 	tuning := Tuning{Batch: 16, Readers: 1, RcvBuf: 1 << 20, SndBuf: 1 << 20, Keepalive: 400 * time.Millisecond, PunchTimeout: 1500 * time.Millisecond}
 	paths := []PathConfig{{Transport: wire.TransportUDP, Obfs: wire.ObfsConfig{Mode: wire.ObfsSTUN}, Weight: 1}}
-	bind := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
+	bind := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"))
 	hubs := []hub.Target{
 		{Addrs: addrs1, PubKey: hk1.Public()},
 		{Addrs: addrs2, PubKey: hk2.Public()},
@@ -1121,8 +1121,8 @@ func TestImpair_AsymmetricDualWANHubRelayAndRedundantHighSkew(t *testing.T) {
 	listenA := freeUDPInPkg(t)
 	tuning := Tuning{Batch: 16, Readers: 1, RcvBuf: 1 << 20, SndBuf: 1 << 20, Keepalive: 400 * time.Millisecond, PunchTimeout: 1500 * time.Millisecond}
 	paths := []PathConfig{{Transport: wire.TransportUDP, Obfs: wire.ObfsConfig{Mode: wire.ObfsSTUN}, Weight: 1}}
-	binds2 := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0"), netip.MustParseAddrPort("127.0.0.1:0")}
-	binds1 := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
+	binds2 := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"), netip.MustParseAddrPort("127.0.0.1:0"))
+	binds1 := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"))
 	hubs := []hub.Target{{Addrs: hubAddrs, PubKey: hk.Public()}}
 
 	nA, err := New(&Config{

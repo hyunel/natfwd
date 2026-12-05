@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"log/slog"
-	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,7 +45,7 @@ type Tuning struct {
 // TransportSink is the minimal transport hook Pipe needs to dispatch WAN packets.
 type TransportSink interface {
 	WANWriters() []transport.Writer
-	WANGroupIndex(local netip.AddrPort) int
+	WANGroupIndex(path wire.PathKey) int
 	WriteTCP(path wire.PathKey, payloads [][]byte) error
 	WriteRelay(chain wire.RelayChain, payloads [][]byte) error
 }
@@ -544,7 +543,7 @@ func (s *Sender) sealScratch(prot *wire.Protector, framed []byte) []byte {
 }
 
 func (s *Sender) pushUDP(path wire.PathKey, out []byte) {
-	gi := s.pipe.sink.WANGroupIndex(path.Local)
+	gi := s.pipe.sink.WANGroupIndex(path)
 	if err := s.wanWriters[gi].Push(out, path.Remote); err == nil {
 		s.udpDirty[gi] = true
 		s.pipe.tracker.NoteDataSent(path, 1)

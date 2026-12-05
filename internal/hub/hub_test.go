@@ -303,7 +303,7 @@ func TestHubMaxSessionsRateLimitAndDiagnose(t *testing.T) {
 	diagAddrs := h.Addrs()[:2]
 	d, err := hub.Diagnose(hub.DiagnoseOptions{
 		PrivateKey: a1,
-		WANBind:    netip.MustParseAddrPort("127.0.0.1:0"),
+		WANBinds:   transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0")),
 		Hubs:       []hub.Target{{Addrs: diagAddrs, PubKey: hk.Public()}},
 		Wait:       1200 * time.Millisecond,
 	}, nil)

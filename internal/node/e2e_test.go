@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/hyunel/natfwd/internal/hub"
+	"github.com/hyunel/natfwd/internal/transport"
 	"github.com/hyunel/natfwd/internal/tunnel"
 	"github.com/hyunel/natfwd/internal/wire"
 )
@@ -38,9 +39,6 @@ func TestNodeConfigPrecedenceMultipathAndTLS(t *testing.T) {
 name = "a"
 key = "` + k1.Encode() + `"
 
-[wan]
-binds = ["127.0.0.1:0", "[::1]:0"]
-
 [[hub]]
 addrs = ["127.0.0.1:10000"]
 pubkey = "` + hubKey.Public().String() + `"
@@ -50,8 +48,8 @@ name = "b"
 pubkey = "` + peerKey.Public().String() + `"
 multipath = "redundant"
 paths = [
-  { transport = "udp", obfuscate = "stun", weight = 3 },
-  { transport = "tcp", obfuscate = "tls", host = "edge.example.com:443", weight = 1 },
+  { transport = "udp", bind = "127.0.0.1:0", obfuscate = "stun", weight = 3 },
+  { transport = "tcp", bind = "[::1]:0", obfuscate = "tls", host = "edge.example.com:443", weight = 1 },
 ]
   [[peer.forward]]
   name = "f1"
@@ -108,7 +106,7 @@ func startNodePair(
 	hubAddrs []netip.AddrPort,
 	pathsA, pathsB []PathConfig,
 	schedA, schedB wire.ScheduleMode,
-	wanBindsA, wanBindsB []netip.AddrPort,
+	wanBindsA, wanBindsB []transport.BindSpec,
 	echoTarget netip.AddrPort,
 ) (*Node, *Node, netip.AddrPort) {
 	t.Helper()
@@ -261,7 +259,7 @@ func TestE2E_TransportsAndObfuscation(t *testing.T) {
 		},
 	}
 
-	bind := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
+	bind := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"))
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			nA, nB, listenA := startNodePair(t, hk.Public(), hubAddrs, tc.paths, tc.paths,
@@ -281,10 +279,10 @@ func TestE2E_MultipathModesDualWAN(t *testing.T) {
 	echoAddr, stopEcho := startEchoInPkg(t)
 	defer stopEcho()
 
-	dualBinds := []netip.AddrPort{
+	dualBinds := transport.BindAddrs(
 		netip.MustParseAddrPort("127.0.0.1:0"),
 		netip.MustParseAddrPort("127.0.0.1:0"),
-	}
+	)
 	paths := []PathConfig{
 		{Transport: wire.TransportUDP, Obfs: wire.ObfsConfig{Mode: wire.ObfsSTUN}, Weight: 2},
 		{Transport: wire.TransportTCP, Obfs: wire.ObfsConfig{Mode: wire.ObfsTLS, Host: "mp.example.com:443"}, Weight: 1},
@@ -383,7 +381,7 @@ func TestE2E_DiagnoseAndBench(t *testing.T) {
 	dk, _ := wire.GenerateKey()
 	d, err := hub.Diagnose(hub.DiagnoseOptions{
 		PrivateKey: dk,
-		WANBind:    netip.MustParseAddrPort("127.0.0.1:0"),
+		WANBinds:   transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0")),
 		Hubs:       []hub.Target{{Addrs: hubAddrs, PubKey: hk.Public()}},
 		Wait:       1500 * time.Millisecond,
 	}, nil)
@@ -395,7 +393,7 @@ func TestE2E_DiagnoseAndBench(t *testing.T) {
 	}
 
 	paths := []PathConfig{{Transport: wire.TransportUDP, Obfs: wire.ObfsConfig{Mode: wire.ObfsSTUN}, Weight: 1}}
-	bind := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
+	bind := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"))
 	kA, _ := wire.GenerateKey()
 	kB, _ := wire.GenerateKey()
 	allowAll := tunnel.AllowAny()
@@ -479,7 +477,7 @@ func TestE2E_GracefulByeProviderFlowScaleAndNFW5Payload(t *testing.T) {
 
 	// 1. Verify TCP forwarding cleanly delivers user payloads starting with literal "NFW5" magic bytes,
 	// and Provider memory stays compact (< 40 MiB) across 256 concurrent client flows.
-	bind := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
+	bind := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"))
 	tcpPaths := []PathConfig{{Transport: wire.TransportTCP, Obfs: wire.ObfsConfig{Mode: wire.ObfsTLS, Host: "scale.example.com:443"}, Weight: 1}}
 	nA, nB, listenA := startNodePair(t, hk.Public(), hubAddrs, tcpPaths, tcpPaths,
 		wire.ScheduleFailover, wire.ScheduleFailover, bind, bind, echoAddr)
@@ -675,7 +673,7 @@ pubkey = %q
 
 	kA, _ := wire.GenerateKey()
 	kB, _ := wire.GenerateKey()
-	bind := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
+	bind := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"))
 	tuning := Tuning{Batch: 32, Readers: 1, RcvBuf: 1 << 20, SndBuf: 1 << 20, Keepalive: 500 * time.Millisecond, PunchTimeout: 1500 * time.Millisecond}
 	paths := []PathConfig{
 		{Transport: wire.TransportUDP, Obfs: wire.ObfsConfig{Mode: wire.ObfsSTUN}, Priority: 1, Weight: 1},
@@ -840,5 +838,291 @@ pubkey = %q
 	var rbuf [16]byte
 	if n, err := rc.Read(rbuf[:]); err == nil && n > 0 {
 		t.Fatalf("expected EOF/RST from closed target port, got %d bytes", n)
+	}
+}
+
+func TestConfig_UnifiedBind(t *testing.T) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var anyUpIface string
+	for _, ifi := range ifaces {
+		if ifi.Flags&net.FlagUp != 0 {
+			anyUpIface = ifi.Name
+			break
+		}
+	}
+	if anyUpIface == "" {
+		t.Skip("no active network interface found")
+	}
+
+	dir := t.TempDir()
+	kA, _ := wire.GenerateKey()
+	kB, _ := wire.GenerateKey()
+
+	writeAndLoad := func(name, doc string) (*Config, error) {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadConfig(p, Overrides{})
+	}
+
+	// 1. Default route when neither node.bind nor paths[].bind is specified.
+	cfgDef, err := writeAndLoad("default.toml", fmt.Sprintf(`
+[node]
+key = %q
+[[peer]]
+name = "b"
+pubkey = %q
+`, kA.Encode(), kB.Public().String()))
+	if err != nil {
+		t.Fatalf("default LoadConfig failed: %v", err)
+	}
+	if len(cfgDef.WANBinds) != 1 || cfgDef.WANBinds[0] != (transport.BindSpec{Addr: netip.MustParseAddrPort("[::]:0")}) {
+		t.Fatalf("expected default dual-stack bind, got %+v", cfgDef.WANBinds)
+	}
+
+	// 2. Route-driven interface binds: eth0/ipv6 + eth0/ipv4 + eth0 merge into one dual-stack socket without [node].bind.
+	cfg, err := writeAndLoad("iface.toml", fmt.Sprintf(`
+[node]
+key = %q
+[[peer]]
+name = "b"
+pubkey = %q
+paths = [
+  { transport = "udp", bind = %q, priority = 1 },
+  { transport = "udp", bind = %q, priority = 2 },
+  { transport = "tcp", bind = %q, priority = 3 },
+]
+`, kA.Encode(), kB.Public().String(), anyUpIface+"/ipv6", anyUpIface+"/ipv4", anyUpIface))
+	if err != nil {
+		t.Fatalf("LoadConfig with route-driven interface bind failed: %v", err)
+	}
+	if len(cfg.WANBinds) != 1 || cfg.WANBinds[0].Iface != anyUpIface || cfg.WANBinds[0].Family != 0 {
+		t.Fatalf("expected 1 merged dual-stack bind for %q, got %+v", anyUpIface, cfg.WANBinds)
+	}
+	if cfg.Peers[0].Paths[0].Bind.Iface != anyUpIface || cfg.Peers[0].Paths[0].Bind.Family != 6 {
+		t.Fatalf("unexpected resolved path[0]: %+v", cfg.Peers[0].Paths[0])
+	}
+
+	// 3. Single-family interface or wildcard paths derive an IPv4-only socket (works on IPv4-only hosts).
+	cfgV4, err := writeAndLoad("iface-v4.toml", fmt.Sprintf(`
+[node]
+key = %q
+[[peer]]
+name = "b"
+pubkey = %q
+paths = [{ transport = "udp", bind = %q }]
+`, kA.Encode(), kB.Public().String(), anyUpIface+"/ipv4"))
+	if err != nil {
+		t.Fatalf("LoadConfig iface/ipv4 failed: %v", err)
+	}
+	if len(cfgV4.WANBinds) != 1 || cfgV4.WANBinds[0].Iface != anyUpIface || cfgV4.WANBinds[0].Family != 4 || !cfgV4.WANBinds[0].Addr.Addr().Is4() {
+		t.Fatalf("expected 1 IPv4-only bind for %q, got %+v", anyUpIface, cfgV4.WANBinds)
+	}
+
+	// 4. Conflicting family between explicit node.bind and wildcard path must fail loudly.
+	if _, err := writeAndLoad("v6-on-v4.toml", fmt.Sprintf(`
+[node]
+key = %q
+bind = "127.0.0.1:0"
+[[peer]]
+name = "b"
+pubkey = %q
+paths = [{ transport = "udp", bind = "ipv6" }]
+`, kA.Encode(), kB.Public().String())); err == nil {
+		t.Fatal("expected LoadConfig error for ipv6 path with IPv4-only node.bind")
+	}
+}
+
+func TestE2E_IPFamilyRouting(t *testing.T) {
+	probe6, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	probe6.Close()
+
+	var loopIface string
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, ifi := range ifaces {
+			if ifi.Flags&net.FlagUp != 0 && ifi.Flags&net.FlagLoopback != 0 {
+				loopIface = ifi.Name
+				break
+			}
+		}
+	}
+
+	dir := t.TempDir()
+	kA, _ := wire.GenerateKey()
+	kB, _ := wire.GenerateKey()
+	kH, _ := wire.GenerateKey()
+
+	hubV4 := freeUDPInPkg(t)
+	hubV6L, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 UDP unavailable: %v", err)
+	}
+	hubV6 := netip.MustParseAddrPort(hubV6L.LocalAddr().String())
+	hubV6L.Close()
+
+	h, err := hub.New(&hub.Config{
+		PrivateKey:   kH,
+		Binds:        []netip.AddrPort{hubV4, hubV6},
+		MaxSessions:  64,
+		RateLimitPPS: 1000,
+		SessionTTL:   time.Minute,
+	}, discardLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = h.Run() }()
+	defer h.Close()
+	<-h.Ready()
+
+	udpEcho, stopUDP := startEchoInPkg(t)
+	defer stopUDP()
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+	go func() {
+		for {
+			c, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	tcpTarget := netip.MustParseAddrPort(tcpLn.Addr().String())
+	localFwd := freeUDPInPkg(t)
+
+	bindLineB := ""
+	if loopIface != "" {
+		bindLineB = fmt.Sprintf("bind = %q\n", loopIface)
+	}
+	cfgAPath := filepath.Join(dir, "node-a-family.toml")
+	cfgBPath := filepath.Join(dir, "node-b-family.toml")
+	docA := fmt.Sprintf(`
+[node]
+name = "node-a"
+key = %q
+[[hub]]
+addrs = [%q, %q]
+pubkey = %q
+[[peer]]
+name = "node-b"
+pubkey = %q
+paths = [
+  { transport = "udp", bind = "ipv6", priority = 1 },
+  { transport = "udp", bind = "ipv4", priority = 2 },
+  { transport = "tcp", bind = "ipv6", priority = 1 },
+  { transport = "tcp", bind = "ipv4", priority = 2 },
+]
+  [[peer.forward]]
+  name = "u"
+  proto = "udp"
+  listen = %q
+  target = %q
+  [[peer.forward]]
+  name = "t"
+  proto = "tcp"
+  listen = %q
+  target = %q
+[tuning]
+keepalive = "500ms"
+punch_timeout = "2s"
+`, kA.Encode(), hubV4.String(), hubV6.String(), kH.Public().String(), kB.Public().String(),
+		localFwd.String(), udpEcho.String(), localFwd.String(), tcpTarget.String())
+
+	docB := fmt.Sprintf(`
+[node]
+name = "node-b"
+key = %q
+%s
+[[hub]]
+addrs = [%q, %q]
+pubkey = %q
+[[peer]]
+name = "node-a"
+pubkey = %q
+allow = [%q, %q]
+paths = [
+  { transport = "udp", bind = "ipv6", priority = 1 },
+  { transport = "udp", bind = "ipv4", priority = 2 },
+  { transport = "tcp", bind = "ipv6", priority = 1 },
+  { transport = "tcp", bind = "ipv4", priority = 2 },
+]
+[tuning]
+keepalive = "500ms"
+punch_timeout = "2s"
+`, kB.Encode(), bindLineB, hubV4.String(), hubV6.String(), kH.Public().String(), kA.Public().String(),
+		udpEcho.String()+"/udp", tcpTarget.String()+"/tcp")
+
+	_ = os.WriteFile(cfgAPath, []byte(docA), 0o600)
+	_ = os.WriteFile(cfgBPath, []byte(docB), 0o600)
+
+	cfgA, err := LoadConfig(cfgAPath, Overrides{})
+	if err != nil {
+		t.Fatalf("LoadConfig A: %v", err)
+	}
+	cfgB, err := LoadConfig(cfgBPath, Overrides{})
+	if err != nil {
+		t.Fatalf("LoadConfig B: %v", err)
+	}
+
+	nB, err := New(cfgB, discardLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = nB.Run() }()
+	defer nB.Close()
+	<-nB.Ready()
+
+	nA, err := New(cfgA, discardLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = nA.Run() }()
+	defer nA.Close()
+	<-nA.Ready()
+
+	deadline := time.Now().Add(6 * time.Second)
+	v6Active := false
+	for time.Now().Before(deadline) {
+		st := nA.Snapshot()
+		if len(st.Peers) == 1 && st.Peers[0].State == "established" {
+			if ap, err := netip.ParseAddrPort(st.Peers[0].Endpoint); err == nil && ap.Addr().Is6() {
+				v6Active = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !v6Active {
+		t.Fatalf("expected bind=\"ipv6\" Tier 1 to select IPv6 primary path, got %+v", nA.Snapshot().Peers)
+	}
+
+	verifyEchoFlows(t, localFwd, 2, 4)
+	tc, err := net.DialTimeout("tcp4", localFwd.String(), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tc.Close()
+	_ = tc.SetDeadline(time.Now().Add(3 * time.Second))
+	msg := bytes.Repeat([]byte("family-iface-tcp-stream-"), 1024)
+	if _, err := tc.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	_ = tc.(*net.TCPConn).CloseWrite()
+	echoed, err := io.ReadAll(tc)
+	if err != nil || !bytes.Equal(echoed, msg) {
+		t.Fatalf("TCP echo mismatch: len=%d err=%v", len(echoed), err)
 	}
 }

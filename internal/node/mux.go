@@ -14,7 +14,7 @@ import (
 )
 
 type wanGroup struct {
-	local netip.AddrPort
+	bind  transport.BindSpec
 	conns []transport.Conn
 	turn  atomic.Uint32
 }
@@ -40,7 +40,7 @@ func newEndpointMux(n *Node) *endpointMux {
 	return &endpointMux{node: n}
 }
 
-func (m *endpointMux) openUDP(binds []netip.AddrPort, readers int) ([]*wanGroup, transport.Result, error) {
+func (m *endpointMux) openUDP(binds []transport.BindSpec, readers int) ([]*wanGroup, transport.Result, error) {
 	var groups []*wanGroup
 	var firstRes transport.Result
 	closeGroups := func() {
@@ -51,9 +51,11 @@ func (m *endpointMux) openUDP(binds []netip.AddrPort, readers int) ([]*wanGroup,
 		}
 	}
 	for i, bind := range binds {
-		conns, res, err := transport.ListenUDPShared(bind, transport.Options{
+		conns, res, err := transport.ListenUDPShared(bind.Addr, transport.Options{
 			RcvBuf:       m.node.cfg.Tuning.RcvBuf,
 			SndBuf:       m.node.cfg.Tuning.SndBuf,
+			Interface:    bind.Iface,
+			V6Only:       bind.Family == 6,
 			Batch:        m.node.cfg.Tuning.Batch,
 			MaxDatagram:  tunnel.MaxWireDatagram,
 			Readers:      readers,
@@ -72,7 +74,12 @@ func (m *endpointMux) openUDP(binds []netip.AddrPort, readers int) ([]*wanGroup,
 				conns[j] = m.wrapUDP(i, conns[j])
 			}
 		}
-		groups = append(groups, &wanGroup{local: conns[0].LocalAddr(), conns: conns})
+		resolved := bind
+		resolved.Addr = conns[0].LocalAddr()
+		groups = append(groups, &wanGroup{
+			bind:  resolved,
+			conns: conns,
+		})
 	}
 	return groups, firstRes, nil
 }
@@ -81,37 +88,40 @@ func (m *endpointMux) setGroups(groups []*wanGroup) {
 	m.wanGroups = groups
 }
 
-func (m *endpointMux) wanAddrs() []netip.Addr {
-	out := make([]netip.Addr, len(m.wanGroups))
+func (m *endpointMux) wanBindSpecs() []transport.BindSpec {
+	out := make([]transport.BindSpec, len(m.wanGroups))
 	for i, g := range m.wanGroups {
-		out[i] = g.local.Addr()
+		out[i] = g.bind
 	}
 	return out
 }
 
-func (m *endpointMux) wanLocalAddrs() []netip.AddrPort {
-	out := make([]netip.AddrPort, len(m.wanGroups))
-	for i, g := range m.wanGroups {
-		out[i] = g.local
-	}
-	return out
+func (m *endpointMux) udpPath(groupIdx int, remote netip.AddrPort) wire.PathKey {
+	g := m.wanGroups[groupIdx]
+	return wire.PathKey{
+		Transport: wire.TransportUDP,
+		Local:     g.bind.Addr,
+		Remote:    remote,
+		Iface:     g.bind.Iface,
+	}.Normalize()
 }
 
-func (m *endpointMux) wanGroupIndex(local netip.AddrPort) int {
-	if !local.IsValid() || len(m.wanGroups) <= 1 {
+func (m *endpointMux) wanGroupIndex(path wire.PathKey) int {
+	if len(m.wanGroups) <= 1 {
 		return 0
 	}
-	local = netip.AddrPortFrom(local.Addr().Unmap(), local.Port())
+	local := netip.AddrPortFrom(path.Local.Addr().Unmap(), path.Local.Port())
 	for i, g := range m.wanGroups {
-		if g.local == local {
+		if g.bind.Iface == path.Iface && g.bind.Addr == local && (!path.Remote.IsValid() || g.bind.Reaches(path.Remote.Addr())) {
+			return i
+		}
+	}
+	for i, g := range m.wanGroups {
+		if g.bind.MatchesSocket(local, path.Remote, path.Iface) {
 			return i
 		}
 	}
 	return 0
-}
-
-func (m *endpointMux) wanConnFor(local netip.AddrPort) transport.Conn {
-	return m.wanGroups[m.wanGroupIndex(local)].conn()
 }
 
 func (m *endpointMux) wanWriters() []transport.Writer {
@@ -122,15 +132,22 @@ func (m *endpointMux) wanWriters() []transport.Writer {
 	return out
 }
 
-func (m *endpointMux) sendUDP(local, dst netip.AddrPort, payload []byte) {
-	if err := m.wanConnFor(local).WriteTo(payload, dst); err != nil {
+func (m *endpointMux) sendGroupUDP(group int, dst netip.AddrPort, payload []byte) {
+	if group < 0 || group >= len(m.wanGroups) {
+		return
+	}
+	if err := m.wanGroups[group].conn().WriteTo(payload, dst); err != nil {
 		m.node.log.Debug("udp control write failed", "dst", dst, "err", err)
 	}
 }
 
+func (m *endpointMux) sendPathUDP(path wire.PathKey, payload []byte) {
+	m.sendGroupUDP(m.wanGroupIndex(path), path.Remote, payload)
+}
+
 func (m *endpointMux) sharesTCPPort(group int) bool {
 	return m.tcp != nil && group < len(m.tcp.binds) && group < len(m.wanGroups) &&
-		m.tcp.binds[group].Port() == m.wanGroups[group].local.Port()
+		m.tcp.binds[group].Addr.Port() == m.wanGroups[group].bind.Addr.Port()
 }
 
 func (m *endpointMux) closeAll() {
@@ -146,7 +163,7 @@ func (m *endpointMux) closeAll() {
 
 func (m *endpointMux) stats() (wan string, tcp string, oversize, rejected uint64) {
 	if len(m.wanGroups) > 0 {
-		wan = m.wanGroups[0].local.String()
+		wan = m.wanGroups[0].bind.String()
 		if m.tcp != nil {
 			tcp = m.tcp.bind.String()
 		}
@@ -183,7 +200,6 @@ func (m *endpointMux) checkPathMTU() {
 func (m *endpointMux) readUDP(groupIdx int, conn transport.Conn) {
 	defer m.node.wg.Done()
 
-	local := m.wanGroups[groupIdx].local
 	pkts := make([]transport.Packet, m.node.cfg.Tuning.Batch)
 	var stages tunnel.StageSet
 
@@ -235,7 +251,7 @@ func (m *endpointMux) readUDP(groupIdx int, conn transport.Conn) {
 					m.node.queueCtrl(groupIdx, src, inner, unmasked)
 					continue
 				}
-				path := wire.UDPWithLocal(local, src)
+				path := m.udpPath(groupIdx, src)
 				if !lastSess.tracker.Plan().AllowsData(path) {
 					continue
 				}
@@ -273,8 +289,8 @@ type sessionSink struct {
 	session *Session
 }
 
-func (s sessionSink) WANWriters() []transport.Writer      { return s.mux.wanWriters() }
-func (s sessionSink) WANGroupIndex(a netip.AddrPort) int  { return s.mux.wanGroupIndex(a) }
+func (s sessionSink) WANWriters() []transport.Writer   { return s.mux.wanWriters() }
+func (s sessionSink) WANGroupIndex(p wire.PathKey) int { return s.mux.wanGroupIndex(p) }
 func (s sessionSink) WriteTCP(p wire.PathKey, b [][]byte) error {
 	if s.mux.tcp == nil {
 		return net.ErrClosed

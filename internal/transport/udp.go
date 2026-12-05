@@ -65,9 +65,12 @@ func DialUDP(target netip.AddrPort, opt Options) (Conn, error) {
 	}
 	opt = resolveUDPOptions(opt)
 	var res Result
+	netw := udpNetworkFor(target.Addr(), false)
 	dialer := net.Dialer{
 		Control: socketControl(sockConfig{
 			udp:          true,
+			family:       sockFamilyFor(netw),
+			iface:        opt.Interface,
 			rcvBuf:       opt.RcvBuf,
 			sndBuf:       opt.SndBuf,
 			dontFragment: opt.DontFragment,
@@ -76,7 +79,7 @@ func DialUDP(target netip.AddrPort, opt Options) (Conn, error) {
 	}
 	raw, err := dialer.DialContext(
 		context.Background(),
-		udpNetworkFor(target.Addr()),
+		netw,
 		target.String(),
 	)
 	if err != nil {
@@ -95,9 +98,12 @@ func listenUDP(bind netip.AddrPort, opt Options, reuse bool) (*net.UDPConn, Resu
 		return nil, Result{}, fmt.Errorf("transport: invalid UDP bind address")
 	}
 	var res Result
+	netw := udpNetworkFor(bind.Addr(), opt.V6Only)
 	config := net.ListenConfig{
 		Control: socketControl(sockConfig{
 			udp:          true,
+			family:       sockFamilyFor(netw),
+			iface:        opt.Interface,
 			rcvBuf:       opt.RcvBuf,
 			sndBuf:       opt.SndBuf,
 			reusePort:    reuse,
@@ -107,7 +113,7 @@ func listenUDP(bind netip.AddrPort, opt Options, reuse bool) (*net.UDPConn, Resu
 	}
 	packetConn, err := config.ListenPacket(
 		context.Background(),
-		udpNetworkFor(bind.Addr()),
+		netw,
 		bind.String(),
 	)
 	if err != nil {
@@ -121,8 +127,8 @@ func listenUDP(bind netip.AddrPort, opt Options, reuse bool) (*net.UDPConn, Resu
 	return uc, res, nil
 }
 
-func udpNetworkFor(addr netip.Addr) string {
-	return networkFor("udp", addr, true)
+func udpNetworkFor(addr netip.Addr, v6Only bool) string {
+	return networkFor("udp", addr, !v6Only)
 }
 
 func Reaches(local, dst netip.Addr) bool {

@@ -18,6 +18,12 @@ func applySockOpts(c syscall.RawConn, cfg sockConfig) (Result, error) {
 
 	err := c.Control(func(fd uintptr) {
 		f := int(fd)
+		if cfg.iface != "" {
+			if err := bindToDevice(f, cfg.iface, cfg.family); err != nil {
+				opErr = err
+				return
+			}
+		}
 		if cfg.reuseAddr {
 			if err := unix.SetsockoptInt(f, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
 				opErr = fmt.Errorf("set SO_REUSEADDR: %w", err)

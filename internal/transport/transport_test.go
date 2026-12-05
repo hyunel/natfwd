@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -346,5 +347,150 @@ func closeConns(conns []transport.Conn) {
 func closeListeners(listeners []transport.Listener) {
 	for _, listener := range listeners {
 		listener.Close()
+	}
+}
+
+func TestResolveBind(t *testing.T) {
+	v4 := netip.MustParseAddr("1.1.1.1")
+	v6 := netip.MustParseAddr("2001:db8::1")
+
+	cases := []struct {
+		in      string
+		want    transport.BindSpec
+		reachV4 bool
+		reachV6 bool
+	}{
+		{"192.168.1.10", transport.BindSpec{Addr: netip.MustParseAddrPort("192.168.1.10:0"), Family: 4}, true, false},
+		{"2001:db8::2", transport.BindSpec{Addr: netip.MustParseAddrPort("[2001:db8::2]:0"), Family: 6}, false, true},
+		{"[::]:0", transport.BindSpec{Addr: netip.MustParseAddrPort("[::]:0"), Family: 0}, true, true},
+		{":45000", transport.BindSpec{Addr: netip.MustParseAddrPort("[::]:45000"), Family: 0}, true, true},
+		{"ipv6:45000", transport.BindSpec{Addr: netip.MustParseAddrPort("[::]:45000"), Family: 6}, false, true},
+		{"ipv4", transport.BindSpec{Addr: netip.MustParseAddrPort("0.0.0.0:0"), Family: 4}, true, false},
+	}
+	for _, tc := range cases {
+		got, err := transport.ResolveBind(tc.in)
+		if err != nil {
+			t.Fatalf("ResolveBind(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want || got.Reaches(v4) != tc.reachV4 || got.Reaches(v6) != tc.reachV6 {
+			t.Fatalf("ResolveBind(%q) = %+v (reaches v4=%v v6=%v), want %+v", tc.in, got, got.Reaches(v4), got.Reaches(v6), tc.want)
+		}
+	}
+	if _, err := transport.ResolveBind("nonexistent-nic-natfwd-9999"); err == nil {
+		t.Fatal("expected error for nonexistent interface name")
+	}
+}
+
+func TestInterfaceSocketBinding(t *testing.T) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chosen *net.Interface
+	var chosenV4 netip.Addr
+	for i := range ifaces {
+		ifi := &ifaces[i]
+		if ifi.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := ifi.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(ipnet.IP)
+			if !ok {
+				continue
+			}
+			addr = addr.Unmap()
+			if addr.Is4() {
+				chosen = ifi
+				chosenV4 = addr
+				break
+			}
+		}
+		if chosen != nil && chosen.Flags&net.FlagLoopback != 0 {
+			break
+		}
+	}
+	if chosen == nil {
+		t.Skip("no up IPv4 interface available")
+	}
+
+	if b, err := transport.ResolveBind(strings.ToUpper(chosen.Name)); err != nil || b.Iface != chosen.Name || b.Family != 0 {
+		t.Fatalf("ResolveBind(%q) = (%+v, %v), want canonical iface %q", strings.ToUpper(chosen.Name), b, err, chosen.Name)
+	}
+	if b, err := transport.ResolveBind(chosen.Name + ":45123"); err != nil || b.Iface != chosen.Name || b.Addr.Port() != 45123 {
+		t.Fatalf("ResolveBind(%q:45123) = (%+v, %v)", chosen.Name, b, err)
+	}
+	if b, err := transport.ResolveBind(chosen.Name + "/ipv6:45124"); err != nil || b.Iface != chosen.Name || b.Family != 6 || b.Addr.Port() != 45124 {
+		t.Fatalf("ResolveBind(%q/ipv6:45124) = (%+v, %v)", chosen.Name, b, err)
+	}
+
+	opt := transport.Options{Interface: chosen.Name, Batch: 2, MaxDatagram: 64, WriteTimeout: ioTimeout}
+
+	bindDual, _, err := transport.ListenUDP(netip.MustParseAddrPort("[::]:0"), opt)
+	skipDenied(t, err)
+	if err != nil {
+		t.Fatalf("ListenUDP dual-stack on interface %q: %v", chosen.Name, err)
+	}
+	defer bindDual.Close()
+
+	bindV4, _, err := transport.ListenUDP(netip.AddrPortFrom(chosenV4, 0), opt)
+	if err != nil {
+		t.Fatalf("ListenUDP v4 on interface %q (%s): %v", chosen.Name, chosenV4, err)
+	}
+	defer bindV4.Close()
+
+	peerV4, _, err := transport.ListenUDP(netip.AddrPortFrom(chosenV4, 0), opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerV4.Close()
+
+	_ = peerV4.SetReadDeadline(time.Now().Add(ioTimeout))
+	if err := bindV4.WriteTo([]byte("iface-udp"), peerV4.LocalAddr()); err != nil {
+		t.Fatalf("interface-bound UDP write: %v", err)
+	}
+	if got := readPackets(t, peerV4, 1); string(got[0].Payload) != "iface-udp" {
+		t.Fatalf("got %q, want iface-udp", got[0].Payload)
+	}
+
+	ls, _, err := transport.ListenTCP(netip.AddrPortFrom(chosenV4, 0), opt)
+	if err != nil {
+		t.Fatalf("ListenTCP on interface %q: %v", chosen.Name, err)
+	}
+	defer closeListeners(ls)
+	srcLs, _, err := transport.ListenTCP(netip.AddrPortFrom(chosenV4, 0), opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeListeners(srcLs)
+
+	accCh := make(chan transport.Conn, 1)
+	go func() {
+		if c, err := ls[0].Accept(); err == nil {
+			accCh <- c
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
+	cli, err := transport.DialTCP(ctx, srcLs[0].LocalAddr(), ls[0].LocalAddr(), opt)
+	cancel()
+	if err != nil {
+		t.Fatalf("DialTCP on interface %q: %v", chosen.Name, err)
+	}
+	defer cli.Close()
+	srv := <-accCh
+	defer srv.Close()
+	_ = srv.SetReadDeadline(time.Now().Add(ioTimeout))
+	if err := cli.WriteTo([]byte("iface-tcp"), ls[0].LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	if got := readPackets(t, srv, 1); string(got[0].Payload) != "iface-tcp" {
+		t.Fatalf("got %q, want iface-tcp", got[0].Payload)
 	}
 }

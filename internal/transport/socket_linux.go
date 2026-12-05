@@ -5,6 +5,7 @@ package transport
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/netip"
 	"syscall"
 	"unsafe"
@@ -13,6 +14,17 @@ import (
 )
 
 func effectiveRcvBuf(reported int) int { return reported / 2 } // Linux doubles SO_RCVBUF for sk_buff overhead.
+
+func bindToDevice(fd int, iface string, _ int) error {
+	ifi, err := lookupInterface(iface)
+	if err != nil {
+		return err
+	}
+	if err := unix.BindToDevice(fd, ifi.Name); err != nil {
+		return fmt.Errorf("SO_BINDTODEVICE %q: %w", ifi.Name, err)
+	}
+	return nil
+}
 
 func enableGSO(fd int) bool {
 	return unix.SetsockoptInt(fd, unix.SOL_UDP, unix.UDP_SEGMENT, 0) == nil

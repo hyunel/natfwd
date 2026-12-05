@@ -111,7 +111,11 @@ func (n *Node) Ready() <-chan struct{} { return n.ready }
 func (n *Node) WANAddrs() []netip.AddrPort {
 	n.lifeMu.Lock()
 	defer n.lifeMu.Unlock()
-	return n.mux.wanLocalAddrs()
+	out := make([]netip.AddrPort, len(n.mux.wanGroups))
+	for i, g := range n.mux.wanGroups {
+		out[i] = g.bind.Addr
+	}
+	return out
 }
 
 func (n *Node) Mapping() p2p.Mapping { return p2p.Mapping(n.mapping.Load()) }
@@ -127,12 +131,11 @@ func (n *Node) readers() int {
 }
 
 func (n *Node) Run() error {
-	binds := n.cfg.WANBinds
-	if len(binds) == 0 {
+	if len(n.cfg.WANBinds) == 0 {
 		return fmt.Errorf("node: no WAN bind address configured")
 	}
 
-	groups, firstRes, err := n.mux.openUDP(binds, n.readers())
+	groups, firstRes, err := n.mux.openUDP(n.cfg.WANBinds, n.readers())
 	if err != nil {
 		return err
 	}
@@ -170,12 +173,13 @@ func (n *Node) Run() error {
 	}()
 
 	n.mux.setGroups(groups)
-	if err := n.hubs.RestrictToLocals(n.mux.wanAddrs()); err != nil {
+	wanSpecs := n.mux.wanBindSpecs()
+	if err := n.hubs.RestrictToBinds(wanSpecs); err != nil {
 		return fmt.Errorf("node: %w", err)
 	}
 	tcpBind := "disabled"
 	if n.usesTransport(wire.TransportTCP) {
-		tcp, err := newTCPPool(n, n.mux.wanLocalAddrs())
+		tcp, err := newTCPPool(n, wanSpecs)
 		if err != nil {
 			return fmt.Errorf("node: %w", err)
 		}
@@ -191,7 +195,7 @@ func (n *Node) Run() error {
 	n.log.Info("node started",
 		"name", n.cfg.Name,
 		"pubkey", n.key.Public().String(),
-		"wan", groups[0].local,
+		"wan", groups[0].bind.String(),
 		"wan_binds", len(groups),
 		"tcp", tcpBind,
 		"readers", totalReaders,
@@ -318,8 +322,8 @@ func (n *Node) controlLoop() error {
 			n.handleTCPEvent(event, time.Now())
 		case now := <-tick.C:
 			n.mux.checkPathMTU()
-			wanLocals := n.mux.wanLocalAddrs()
-			for _, tr := range n.hubs.Tick(now, n.cfg.Tuning.Keepalive, wanLocals, n.mux.sendUDP) {
+			wanBinds := n.mux.wanBindSpecs()
+			for _, tr := range n.hubs.Tick(now, n.cfg.Tuning.Keepalive, wanBinds, n.mux.sendGroupUDP) {
 				n.onReflectionChanged(tr, now)
 			}
 			for _, s := range n.sessions {
@@ -538,7 +542,7 @@ func (n *Node) handlePeerFrame(
 			return
 		}
 	}
-	path := wire.UDPWithLocal(n.mux.wanGroups[groupIdx].local, src)
+	path := n.mux.udpPath(groupIdx, src)
 	if !s.acceptsPath(path, f, body) || !s.replay.Accept(f.Epoch, f.Counter) {
 		return
 	}
@@ -547,7 +551,7 @@ func (n *Node) handlePeerFrame(
 
 func (n *Node) redeliverAsData(groupIdx int, src netip.AddrPort, b []byte, now time.Time) {
 	if s := n.endpoints.Lookup(groupIdx, src); s != nil && !s.pipe.Protector().Enabled() {
-		path := wire.UDPWithLocal(n.mux.wanGroups[groupIdx].local, src)
+		path := n.mux.udpPath(groupIdx, src)
 		if s.tracker.Plan().AllowsData(path) {
 			s.pipe.DeliverOne(path, b, now)
 		}
@@ -578,13 +582,17 @@ func (n *Node) selfCandidates(now time.Time) []wire.Candidate {
 	if n.hostCandidates == nil || now.Sub(n.hostCandidatesAt) >= 30*time.Second {
 		var hosts []wire.Candidate
 		for _, g := range n.mux.wanGroups {
-			if !g.local.Addr().IsUnspecified() {
+			if !g.bind.Addr.Addr().IsUnspecified() {
 				hosts = append(hosts,
-					wire.Candidate{Transport: wire.TransportUDP, Endpoint: g.local, Origin: wire.OriginHost},
-					wire.Candidate{Transport: wire.TransportTCP, Endpoint: g.local, Origin: wire.OriginHost},
+					wire.Candidate{Transport: wire.TransportUDP, Endpoint: g.bind.Addr, Origin: wire.OriginHost},
+					wire.Candidate{Transport: wire.TransportTCP, Endpoint: g.bind.Addr, Origin: wire.OriginHost},
 				)
 			} else {
-				hosts = append(hosts, p2p.LocalCandidates(g.local.Port())...)
+				for _, c := range p2p.LocalCandidates(g.bind.Addr.Port(), g.bind.Iface) {
+					if g.bind.Reaches(c.Endpoint.Addr()) {
+						hosts = append(hosts, c)
+					}
+				}
 			}
 		}
 		n.hostCandidates = hosts
@@ -604,7 +612,7 @@ func (n *Node) reachable(cands []wire.Candidate) []wire.Candidate {
 			continue
 		}
 		for _, g := range n.mux.wanGroups {
-			if transport.Reaches(g.local.Addr(), c.Endpoint.Addr()) {
+			if g.bind.Reaches(c.Endpoint.Addr()) {
 				out = append(out, c)
 				break
 			}
@@ -673,7 +681,7 @@ func (n *Node) sendViaHubs(s *Session, body wire.Body) {
 			return
 		}
 		if n.hubs.Len() > 0 {
-			n.hubs.SendRelay(s.peer.PubKey.ID(), s.sid, inner, n.mux.wanLocalAddrs(), n.mux.sendUDP)
+			n.hubs.SendRelay(s.peer.PubKey.ID(), s.sid, inner, n.mux.wanBindSpecs(), n.mux.sendGroupUDP)
 		}
 		for i := range min(len(chains), 2) {
 			_ = n.relay.SendControl(s.peer.PubKey.ID(), chains[i], inner)
@@ -688,10 +696,19 @@ func (n *Node) sendViaHubs(s *Session, body wire.Body) {
 		}
 		pkt := s.pipe.Protector().SealControl(nil, directInner)
 		for _, dst := range targets {
-			for _, g := range n.mux.wanGroups {
-				if transport.Reaches(g.local.Addr(), dst.Addr()) {
-					n.mux.sendUDP(g.local, dst, pkt)
-					break
+			sent := false
+			for gi, g := range n.mux.wanGroups {
+				if g.bind.Reaches(dst.Addr()) && s.tracker.AllowsPath(n.mux.udpPath(gi, dst)) {
+					n.mux.sendGroupUDP(gi, dst, pkt)
+					sent = true
+				}
+			}
+			if !sent {
+				for gi, g := range n.mux.wanGroups {
+					if g.bind.Reaches(dst.Addr()) {
+						n.mux.sendGroupUDP(gi, dst, pkt)
+						break
+					}
 				}
 			}
 		}

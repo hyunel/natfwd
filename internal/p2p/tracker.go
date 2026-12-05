@@ -1264,6 +1264,9 @@ func (t *Tracker) pathLess(a, b wire.PathKey) bool {
 	if cmp := a.Local.Compare(b.Local); cmp != 0 {
 		return cmp < 0
 	}
+	if a.Iface != b.Iface {
+		return a.Iface < b.Iface
+	}
 	return a.Remote.Compare(b.Remote) < 0
 }
 

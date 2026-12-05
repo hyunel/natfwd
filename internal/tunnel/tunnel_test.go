@@ -85,7 +85,7 @@ func TestEndpointTableLifecycle(t *testing.T) {
 type fakeSink struct{}
 
 func (fakeSink) WANWriters() []transport.Writer                { return nil }
-func (fakeSink) WANGroupIndex(netip.AddrPort) int              { return 0 }
+func (fakeSink) WANGroupIndex(wire.PathKey) int                { return 0 }
 func (fakeSink) WriteTCP(wire.PathKey, [][]byte) error         { return nil }
 func (fakeSink) WriteRelay(wire.RelayChain, [][]byte) error    { return nil }
 
@@ -199,7 +199,7 @@ type captureRelaySink struct {
 }
 
 func (s *captureRelaySink) WANWriters() []transport.Writer         { return nil }
-func (s *captureRelaySink) WANGroupIndex(netip.AddrPort) int       { return 0 }
+func (s *captureRelaySink) WANGroupIndex(wire.PathKey) int         { return 0 }
 func (s *captureRelaySink) WriteTCP(wire.PathKey, [][]byte) error  { return nil }
 func (s *captureRelaySink) WriteRelay(c wire.RelayChain, b [][]byte) error {
 	s.mu.Lock()

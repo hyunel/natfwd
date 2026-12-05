@@ -144,7 +144,7 @@ func peerStatusByName(st Status, name string) (PeerStatus, bool) {
 func TestStaticPublicIP_ZeroHubDirectAndPeerRelay(t *testing.T) {
 	echoAddr, stopEcho := startEchoInPkg(t)
 	defer stopEcho()
-	bind := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
+	bind := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"))
 	tuning := Tuning{Batch: 32, Readers: 1, RcvBuf: 1 << 20, SndBuf: 1 << 20, Keepalive: 500 * time.Millisecond, PunchTimeout: 1500 * time.Millisecond}
 
 	for _, serverIsController := range []bool{false, true} {
@@ -221,7 +221,7 @@ func TestStaticPublicIP_ZeroHubDirectAndPeerRelay(t *testing.T) {
 
 				startSrv := func() (*Node, func()) {
 					n, err := New(&Config{
-						Name: "static-srv", PrivateKey: kSrv, WANBinds: []netip.AddrPort{srvAddr}, Tuning: fastTuning,
+						Name: "static-srv", PrivateKey: kSrv, WANBinds: transport.BindAddrs(srvAddr), Tuning: fastTuning,
 						Peers: []PeerConfig{{Name: "nat-cli", PubKey: kCli.Public(), Paths: udpSTUN, Allow: tunnel.AllowAny()}},
 					}, discardLog())
 					if err != nil {
@@ -343,7 +343,7 @@ func TestRelay_1HopBlockedDirectAndBench(t *testing.T) {
 	kR, _ := wire.GenerateKey()
 	kB, _ := wire.GenerateKey()
 	hubs := []hub.Target{{Addrs: hubAddrs, PubKey: hk.Public()}}
-	bind := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
+	bind := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"))
 	tuning := Tuning{Batch: 32, Readers: 1, RcvBuf: 1 << 20, SndBuf: 1 << 20, Keepalive: 500 * time.Millisecond, PunchTimeout: 1500 * time.Millisecond}
 
 	udpSTUN := []PathConfig{{Transport: wire.TransportUDP, Obfs: wire.ObfsConfig{Mode: wire.ObfsSTUN}, Weight: 1}}
@@ -447,7 +447,7 @@ func TestRelay_2HopChainWildcardAndFastNackFailover(t *testing.T) {
 	kR3, _ := wire.GenerateKey()
 
 	hubs := []hub.Target{{Addrs: hubAddrs, PubKey: hk.Public()}}
-	bind := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
+	bind := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"))
 	tuning := Tuning{Batch: 32, Readers: 1, RcvBuf: 1 << 20, SndBuf: 1 << 20, Keepalive: 15 * time.Second, PunchTimeout: 1500 * time.Millisecond}
 	udpOnly := []PathConfig{{Transport: wire.TransportUDP, Weight: 1}}
 
@@ -564,7 +564,7 @@ func TestRelay_DirectBlockedUpgradeAndFallback(t *testing.T) {
 	kR, _ := wire.GenerateKey()
 
 	hubs := []hub.Target{{Addrs: hubAddrs, PubKey: hk.Public()}}
-	bind := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
+	bind := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"))
 	tuning := Tuning{Batch: 16, Readers: 1, RcvBuf: 1 << 20, SndBuf: 1 << 20, Keepalive: 400 * time.Millisecond, PunchTimeout: 1500 * time.Millisecond}
 	udpOnly := []PathConfig{{Transport: wire.TransportUDP, Weight: 1}}
 	chainR, _ := wire.NewRelayChain(kR.Public().ID())
@@ -638,9 +638,6 @@ func TestRelay_TieredMultipathPermissionAndTOML(t *testing.T) {
 name = "edge-a"
 key = "` + kSelf.Encode() + `"
 
-[wan]
-binds = ["127.0.0.1:0", "[::1]:0"]
-
 [[peer]]
 name = "r1"
 pubkey = "` + kR1.Public().String() + `"
@@ -697,8 +694,8 @@ paths = [
 	kC, _ := wire.GenerateKey()
 	kR, _ := wire.GenerateKey()
 	chainR, _ := wire.NewRelayChain(kR.Public().ID())
-	singleBind := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}
-	dualBinds := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0"), netip.MustParseAddrPort("127.0.0.1:0")}
+	singleBind := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"))
+	dualBinds := transport.BindAddrs(netip.MustParseAddrPort("127.0.0.1:0"), netip.MustParseAddrPort("127.0.0.1:0"))
 
 	// On R: A allows B, B allows A, C only allows local 127.0.0.1:9999 (not B!) -> C cannot transit through R!
 	nR := startMatrixNode(t, &Config{

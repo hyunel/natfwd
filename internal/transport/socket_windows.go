@@ -3,6 +3,7 @@
 package transport
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -21,9 +22,37 @@ const (
 	ipv6DontFrag     = 14
 	ipPktInfo        = 19
 	ipv6PktInfo      = 19
+	ipUnicastIf      = 31
+	ipv6UnicastIf    = 31
 	sioUDPConnReset  = 0x9800000C
 	sioUDPNetReset   = 0x9800000F
 )
+
+func bindToDevice(h windows.Handle, iface string, family int) error {
+	ifi, err := lookupInterface(iface)
+	if err != nil {
+		return err
+	}
+	var netIdx [4]byte
+	binary.BigEndian.PutUint32(netIdx[:], uint32(ifi.Index))
+	switch family {
+	case 4:
+		if err := windows.Setsockopt(h, windows.IPPROTO_IP, ipUnicastIf, &netIdx[0], 4); err != nil {
+			return fmt.Errorf("set IP_UNICAST_IF %q: %w", ifi.Name, err)
+		}
+	case 6:
+		if err := windows.SetsockoptInt(h, windows.IPPROTO_IPV6, ipv6UnicastIf, ifi.Index); err != nil {
+			return fmt.Errorf("set IPV6_UNICAST_IF %q: %w", ifi.Name, err)
+		}
+	default:
+		err6 := windows.SetsockoptInt(h, windows.IPPROTO_IPV6, ipv6UnicastIf, ifi.Index)
+		err4 := windows.Setsockopt(h, windows.IPPROTO_IP, ipUnicastIf, &netIdx[0], 4)
+		if err6 != nil && err4 != nil {
+			return fmt.Errorf("set UNICAST_IF %q: %w", ifi.Name, err6)
+		}
+	}
+	return nil
+}
 
 func applySockOpts(c syscall.RawConn, cfg sockConfig) (Result, error) {
 	var res Result
@@ -31,6 +60,12 @@ func applySockOpts(c syscall.RawConn, cfg sockConfig) (Result, error) {
 
 	err := c.Control(func(fd uintptr) {
 		h := windows.Handle(fd)
+		if cfg.iface != "" {
+			if err := bindToDevice(h, cfg.iface, cfg.family); err != nil {
+				opErr = err
+				return
+			}
+		}
 		if cfg.reuseAddr {
 			if err := windows.SetsockoptInt(h, windows.SOL_SOCKET, windows.SO_REUSEADDR, 1); err != nil {
 				opErr = fmt.Errorf("set SO_REUSEADDR: %w", err)

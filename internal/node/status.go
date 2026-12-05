@@ -103,6 +103,9 @@ func (n *Node) Snapshot() Status {
 			local := ""
 			if snap.Path.Local.IsValid() {
 				local = snap.Path.Local.String()
+				if snap.Path.Iface != "" {
+					local += "@" + snap.Path.Iface
+				}
 			}
 			ps.Paths = append(ps.Paths, PathStatus{
 				Transport: snap.Path.Transport.String(),

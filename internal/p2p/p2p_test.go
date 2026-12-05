@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/hyunel/natfwd/internal/p2p"
+	"github.com/hyunel/natfwd/internal/transport"
 	"github.com/hyunel/natfwd/internal/wire"
 )
 
@@ -205,7 +206,7 @@ func TestICEChecklistAndPeerReflexiveDiscovery(t *testing.T) {
 	}
 	tr.SetKnownCandidates(remotes, nil)
 
-	list := tr.BuildChecklist(locals, remotes, wire.TransportUDP, nil)
+	list := tr.BuildChecklist(transport.BindAddrs(locals...), remotes, wire.TransportUDP)
 	if len(list) != 6 {
 		t.Fatalf("checklist len = %d, want 6", len(list))
 	}
@@ -601,16 +602,16 @@ func TestTieredMultipathPriorityWeightBindAndRedundant(t *testing.T) {
 	t.Run("tiered-weighted-and-cascade-failover", func(t *testing.T) {
 		tr := p2p.NewTracker(p2p.Controller)
 		tr.SetPathRules([]p2p.PathRule{
-			{Transport: wire.TransportUDP, Bind: wan0, Priority: 1, Weight: 3},
-			{Transport: wire.TransportUDP, Bind: wan1, Priority: 1, Weight: 1},
+			{Transport: wire.TransportUDP, Bind: transport.BindAddr(wan0), Priority: 1, Weight: 3},
+			{Transport: wire.TransportUDP, Bind: transport.BindAddr(wan1), Priority: 1, Weight: 1},
 			{Transport: wire.TransportRelay, Relay: cR1R2, Priority: 2, Weight: 1},
 			{Transport: wire.TransportRelay, Relay: cR3, Priority: 3, Weight: 1},
 		}, wire.ScheduleWeighted, 2, true)
 
 		// BuildChecklist must exclude unbound wan2 while keeping wan0 and wan1.
-		chk := tr.BuildChecklist([]netip.AddrPort{wan0, wan1, wan2}, []wire.Candidate{
+		chk := tr.BuildChecklist(transport.BindAddrs(wan0, wan1, wan2), []wire.Candidate{
 			{Transport: wire.TransportUDP, Origin: wire.OriginReflected, Endpoint: rem},
-		}, wire.TransportUDP, nil)
+		}, wire.TransportUDP)
 		if len(chk) != 2 {
 			t.Fatalf("checklist len = %d, want 2 (wan2 excluded)", len(chk))
 		}
@@ -675,8 +676,8 @@ func TestTieredMultipathPriorityWeightBindAndRedundant(t *testing.T) {
 	t.Run("cross-tier-redundant-3-paths-and-sovereign-follower", func(t *testing.T) {
 		tr := p2p.NewTracker(p2p.Controller)
 		tr.SetPathRules([]p2p.PathRule{
-			{Transport: wire.TransportUDP, Bind: wan0, Priority: 1, Weight: 1},
-			{Transport: wire.TransportUDP, Bind: wan1, Priority: 1, Weight: 1},
+			{Transport: wire.TransportUDP, Bind: transport.BindAddr(wan0), Priority: 1, Weight: 1},
+			{Transport: wire.TransportUDP, Bind: transport.BindAddr(wan1), Priority: 1, Weight: 1},
 			{Transport: wire.TransportRelay, Relay: cR1, Priority: 2, Weight: 1},
 			{Transport: wire.TransportRelay, Relay: cR3, Priority: 3, Weight: 1},
 		}, wire.ScheduleRedundant, 3, true)
@@ -710,6 +711,95 @@ func TestTieredMultipathPriorityWeightBindAndRedundant(t *testing.T) {
 		fd := foll.OnPathPing(pWan0, p2p.ProbeNominate, now.Add(10*time.Millisecond))
 		if fd.ActiveChanged || foll.Plan().Primary != pR1 {
 			t.Fatalf("sovereign follower downgraded Tier 1 relay on controller's Tier 2 UDP nomination: %+v", fd)
+		}
+	})
+}
+
+func TestUnifiedBindInterfaceAndFamilyRouting(t *testing.T) {
+	now := time.Now()
+	unspec := netip.MustParseAddrPort("[::]:45000")
+	remV4 := netip.MustParseAddrPort("198.51.100.20:45000")
+	remV6 := netip.MustParseAddrPort("[2001:db8::20]:45000")
+
+	t.Run("ipv6-preferred-over-ipv4-on-single-wildcard-socket", func(t *testing.T) {
+		tr := p2p.NewTracker(p2p.Controller)
+		tr.SetPathRules([]p2p.PathRule{
+			{Transport: wire.TransportUDP, Bind: transport.BindSpec{Family: 6}, Priority: 1, Weight: 1},
+			{Transport: wire.TransportUDP, Bind: transport.BindSpec{Family: 4}, Priority: 2, Weight: 1},
+		}, wire.ScheduleFailover, 2, false)
+
+		pV4 := wire.UDPWithLocal(unspec, remV4)
+		pV6 := wire.UDPWithLocal(unspec, remV6)
+
+		// Checklist must place IPv6 (Tier 1) ahead of IPv4 (Tier 2) even when both share OriginReflected and [::]:45000!
+		chk := tr.BuildChecklist(transport.BindAddrs(unspec), []wire.Candidate{
+			{Transport: wire.TransportUDP, Origin: wire.OriginReflected, Endpoint: remV4},
+			{Transport: wire.TransportUDP, Origin: wire.OriginReflected, Endpoint: remV6},
+		}, wire.TransportUDP)
+		if len(chk) != 2 || chk[0].Path != pV6 || chk[1].Path != pV4 {
+			t.Fatalf("unexpected family checklist order: %+v", chk)
+		}
+
+		// Bring up IPv4 first -> immediately active; then IPv6 arrives -> preempts IPv4 to Tier 1!
+		d4 := tr.OnHandshake(pV4, now)
+		if !d4.ActiveChanged || d4.Current != pV4 {
+			t.Fatalf("expected initial IPv4 active, got %+v", d4)
+		}
+		tr.OnPathPong(pV4, d4.Probe.Token, now.Add(5*time.Millisecond))
+
+		d6 := tr.OnHandshake(pV6, now.Add(10*time.Millisecond))
+		dProm := tr.OnPathPong(pV6, d6.Probe.Token, now.Add(12*time.Millisecond))
+		if !dProm.ActiveChanged || dProm.Current != pV6 {
+			t.Fatalf("expected Tier 1 IPv6 to preempt Tier 2 IPv4, got %+v", dProm)
+		}
+
+		// Drop IPv6 -> instant hitless failover to warm-standby IPv4!
+		df := tr.OnPathDown(pV6, now.Add(50*time.Millisecond))
+		if !df.ActiveChanged || df.Current != pV4 {
+			t.Fatalf("expected instant failover to IPv4, got %+v", df)
+		}
+	})
+
+	t.Run("interface-and-family-specificity-and-weighted-ifaces", func(t *testing.T) {
+		tr := p2p.NewTracker(p2p.Controller)
+		tr.SetPathRules([]p2p.PathRule{
+			{Transport: wire.TransportUDP, Bind: transport.BindSpec{Iface: "eth0", Family: 6}, Priority: 1, Weight: 1},
+			{Transport: wire.TransportUDP, Bind: transport.BindSpec{Iface: "eth0"}, Priority: 2, Weight: 3},
+			{Transport: wire.TransportUDP, Bind: transport.BindSpec{Iface: "eth1"}, Priority: 2, Weight: 1},
+		}, wire.ScheduleWeighted, 2, false)
+
+		pEth0V6 := wire.PathKey{Transport: wire.TransportUDP, Local: unspec, Remote: remV6, Iface: "eth0"}.Normalize()
+		pEth0V4 := wire.PathKey{Transport: wire.TransportUDP, Local: unspec, Remote: remV4, Iface: "eth0"}.Normalize()
+		pEth1V4 := wire.PathKey{Transport: wire.TransportUDP, Local: unspec, Remote: remV4, Iface: "eth1"}.Normalize()
+		pEth2V4 := wire.PathKey{Transport: wire.TransportUDP, Local: unspec, Remote: remV4, Iface: "eth2"}.Normalize()
+
+		if tr.AllowsPath(pEth2V4) {
+			t.Fatal("unconfigured eth2 must be rejected")
+		}
+
+		// Establish Tier-2 eth0/v4 + eth1/v4 -> weighted 3:1 split across identical [::]:45000 ports distinguished by Iface!
+		d0 := tr.OnHandshake(pEth0V4, now)
+		tr.OnPathPong(pEth0V4, d0.Probe.Token, now.Add(2*time.Millisecond))
+		d1 := tr.OnHandshake(pEth1V4, now.Add(3*time.Millisecond))
+		tr.OnPathPong(pEth1V4, d1.Probe.Token, now.Add(5*time.Millisecond))
+
+		counts := map[wire.PathKey]int{}
+		for i := range 400 {
+			k, ok := tr.Plan().Pick(uint16(i))
+			if !ok {
+				t.Fatal("Pick failed")
+			}
+			counts[k]++
+		}
+		if counts[pEth0V4] != 300 || counts[pEth1V4] != 100 {
+			t.Fatalf("weighted interface counts = eth0:%d eth1:%d, want 300:100", counts[pEth0V4], counts[pEth1V4])
+		}
+
+		// Bring up eth0/ipv6 (more specific rule -> Tier 1!) -> preempts Tier 2!
+		d6 := tr.OnHandshake(pEth0V6, now.Add(10*time.Millisecond))
+		dp := tr.OnPathPong(pEth0V6, d6.Probe.Token, now.Add(12*time.Millisecond))
+		if !dp.ActiveChanged || dp.Current != pEth0V6 || len(tr.Plan().Active) != 1 {
+			t.Fatalf("expected Tier 1 eth0/ipv6 to preempt Tier 2, got %+v active=%+v", dp, tr.Plan().Active)
 		}
 	})
 }

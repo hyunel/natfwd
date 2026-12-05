@@ -1,10 +1,8 @@
 [node]
 name = "node-a"
 key_file = "/etc/natfwd/node.key"
-
-[wan]
-# Use binds = ["ip1:0", "ip2:0"] for multi-NIC multipath.
-bind = "[::]:0"
+# Optional default bind (IP[:port], interface name, or "ipv6"/"ipv4"). Defaults to OS routing ("[::]:0").
+# bind = ":4433"
 
 [[hub]]
 # Optional when peers have static public endpoints = ["ip:port"].

@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/hyunel/natfwd/internal/p2p"
-	"github.com/hyunel/natfwd/internal/transport"
 	"github.com/hyunel/natfwd/internal/tunnel"
 	"github.com/hyunel/natfwd/internal/wire"
 )
@@ -624,7 +623,8 @@ func (s *Session) needsTCPPath() bool {
 	for _, b := range s.node.mux.tcp.binds {
 		reachesRemote := false
 		for _, rc := range s.remoteCandidates {
-			if rc.Transport == wire.TransportTCP && transport.Reaches(b.Addr(), rc.Endpoint.Addr()) {
+			if rc.Transport == wire.TransportTCP && b.Reaches(rc.Endpoint.Addr()) &&
+				s.tracker.AllowsPath(wire.PathKey{Transport: wire.TransportTCP, Local: b.Addr, Remote: rc.Endpoint, Iface: b.Iface}) {
 				reachesRemote = true
 				break
 			}
@@ -634,7 +634,7 @@ func (s *Session) needsTCPPath() bool {
 		}
 		hasBind := false
 		for _, ps := range snaps {
-			if ps.Path.Transport == wire.TransportTCP && ps.Path.Local == b &&
+			if ps.Path.Transport == wire.TransportTCP && b.MatchesSocket(ps.Path.Local, ps.Path.Remote, ps.Path.Iface) &&
 				(ps.State == p2p.PathActive || ps.State == p2p.PathStandby) {
 				hasBind = true
 				break
