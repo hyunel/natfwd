@@ -637,21 +637,36 @@ func (t *Tracker) TickMaintenance(now time.Time, keepalive, recoveryTimeout time
 		}
 	}
 
-	// 2. Active-path silence timeout.
-	if t.established && !t.recovering && t.primary.Valid() {
-		if r := t.paths[t.primary]; r != nil {
-			if age := t.recordSilentFor(r, now); age > 3*keepalive {
-				d := t.markPathDownLocked(t.primary, now, 2*keepalive)
-				downPaths := append(decision.DownPaths, d.DownPaths...)
-				if d.ActiveChanged || d.ActiveLost {
-					decision = d
-					if d.Probe != nil {
-						probes = append(probes, *d.Probe)
-					}
-					probes = append(probes, d.Probes...)
-				}
-				decision.DownPaths = downPaths
+	// 2. Active-path and TCP-underlay silence timeout.
+	if t.established && !t.recovering {
+		var silent []wire.PathKey
+		for _, r := range t.paths {
+			if !r.usable() {
+				continue
 			}
+			if r.path != t.primary && r.path.Transport != wire.TransportTCP {
+				continue
+			}
+			if t.recordSilentFor(r, now) > 3*keepalive {
+				silent = append(silent, r.path)
+			}
+		}
+		for _, p := range silent {
+			if r := t.paths[p]; r == nil || !r.usable() {
+				continue
+			}
+			d := t.markPathDownLocked(p, now, 2*keepalive)
+			downPaths := append(decision.DownPaths, d.DownPaths...)
+			if d.ActiveChanged || d.ActiveLost {
+				decision = d
+				if d.Probe != nil {
+					probes = append(probes, *d.Probe)
+				}
+				probes = append(probes, d.Probes...)
+			} else {
+				decision.Validated = true
+			}
+			decision.DownPaths = downPaths
 		}
 	}
 

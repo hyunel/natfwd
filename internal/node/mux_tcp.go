@@ -599,6 +599,15 @@ func (t *tcpPool) replaced(peer *tcpPeerConn, session *Session) bool {
 	return current != nil && current != peer
 }
 
+func (t *tcpPool) dropPath(session *Session, path wire.PathKey) {
+	t.mu.RLock()
+	peer := t.conns[session][path]
+	t.mu.RUnlock()
+	if peer != nil {
+		peer.conn.Close()
+	}
+}
+
 func (t *tcpPool) reset(session *Session) {
 	t.mu.Lock()
 	if attempt := t.attempts[session]; attempt != nil {
@@ -672,6 +681,7 @@ func (n *Node) handleTCPEvent(event tcpEvent, now time.Time) {
 			return
 		}
 		if !decision.ActiveLost {
+			session.logRouteChange("tcp path closed")
 			return
 		}
 		session.log.Warn("active tcp path closed", "endpoint", event.peer.path.Remote)

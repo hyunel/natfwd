@@ -189,14 +189,15 @@ func (n *Node) Run() error {
 	}
 
 	totalReaders := 0
-	for _, g := range groups {
+	bindLabels := make([]string, len(groups))
+	for i, g := range groups {
 		totalReaders += len(g.conns)
+		bindLabels[i] = g.bind.String()
 	}
 	n.log.Info("node started",
 		"name", n.cfg.Name,
 		"pubkey", n.key.Public().String(),
-		"wan", groups[0].bind.String(),
-		"wan_binds", len(groups),
+		"binds", bindLabels,
 		"tcp", tcpBind,
 		"readers", totalReaders,
 		"gso", firstRes.GSO,

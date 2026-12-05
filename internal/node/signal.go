@@ -529,6 +529,8 @@ func (s *Session) dispatchPeerBody(
 		s.onPathPong(path, m, now)
 	case *wire.Bye:
 		s.log.Info("peer said goodbye", "transport", path.Transport)
+		s.tracker.ClearActive()
+		s.logRouteChange("peer bye")
 		if err := s.beginSession(now); err != nil {
 			s.fail(now, err.Error())
 		}
@@ -658,12 +660,73 @@ func (s *Session) sendControlPath(path wire.PathKey, sid wire.SessionID, body wi
 	}
 }
 
+func (s *Session) routeSummary(plan *p2p.Plan) (sig, primary string, routes, tcpRoutes []string) {
+	if plan == nil || plan.Empty() {
+		return "", "", nil, nil
+	}
+	primary = s.node.formatPathRoute(plan.Primary)
+	routes = s.node.formatPlanRoutes(plan.Active)
+	if s.hasTCPForwards() {
+		tcpRoutes = s.node.formatPlanRoutes(plan.TCP)
+		if slices.Equal(tcpRoutes, routes) {
+			tcpRoutes = nil
+		}
+	}
+	var b strings.Builder
+	b.WriteString(plan.Mode.String())
+	b.WriteByte('|')
+	b.WriteString(primary)
+	b.WriteByte('|')
+	b.WriteString(strings.Join(routes, ","))
+	if len(tcpRoutes) > 0 {
+		b.WriteByte('|')
+		b.WriteString(strings.Join(tcpRoutes, ","))
+	}
+	return b.String(), primary, routes, tcpRoutes
+}
+
+func (s *Session) logRouteChange(why string) {
+	plan := s.tracker.Plan()
+	if plan == s.lastRoutePlan {
+		return
+	}
+	s.lastRoutePlan = plan
+	sig, primary, routes, tcpRoutes := s.routeSummary(plan)
+	if sig == s.lastRouteSig {
+		return
+	}
+	prev := s.lastRouteSig
+	s.lastRouteSig = sig
+	if sig == "" {
+		if prev != "" {
+			s.log.Warn("route cleared", "why", why)
+		}
+		return
+	}
+	args := []any{
+		"schedule", plan.Mode.String(),
+		"primary", primary,
+		"routes", routes,
+		"why", why,
+	}
+	if len(tcpRoutes) > 0 {
+		args = append(args, "tcp_routes", tcpRoutes)
+	}
+	s.log.Info("route changed", args...)
+}
+
 func (s *Session) applyPath(d p2p.Decision, now time.Time, why string) {
 	if !d.Validated {
 		return
 	}
 	for _, dp := range d.DownPaths {
 		s.unbindUDPEndpoint(dp)
+		if dp.Transport == wire.TransportTCP {
+			s.pipe.OnPathDown(dp)
+			if s.node.mux.tcp != nil {
+				s.node.mux.tcp.dropPath(s, dp)
+			}
+		}
 	}
 	if d.ActiveLost && !d.ActiveChanged {
 		if d.Recovering {
@@ -687,27 +750,31 @@ func (s *Session) applyPath(d p2p.Decision, now time.Time, why string) {
 		}
 		s.tracker.ScheduleHeartbeat(nextHeartbeat)
 
-		endpoint := s.node.formatPathEndpoint(d.Current)
 		if d.BecameEstablished {
+			plan := s.tracker.Plan()
+			sig, primary, routes, tcpRoutes := s.routeSummary(plan)
+			s.lastRoutePlan = plan
+			s.lastRouteSig = sig
 			obfsCfg := s.pathObfs(d.Current.Transport)
-			s.log.Info("established",
-				"transport", d.Current.Transport,
+			args := []any{
 				"schedule", s.tracker.Schedule().String(),
+				"primary", primary,
+				"routes", routes,
 				"obfuscate", obfsCfg.String(),
-				"host", obfsCfg.Host,
-				"endpoint", endpoint,
 				"why", why,
 				"after", now.Sub(s.attemptStarted).Round(time.Millisecond),
-				"rules", s.pipe.RuleCount())
-		} else {
-			s.log.Info("peer path moved",
-				"previous_transport", d.Previous.Transport,
-				"previous", s.node.formatPathEndpoint(d.Previous),
-				"transport", d.Current.Transport,
-				"endpoint", endpoint,
-				"why", why)
+				"rules", s.pipe.RuleCount(),
+			}
+			if obfsCfg.Host != "" {
+				args = append(args, "host", obfsCfg.Host)
+			}
+			if len(tcpRoutes) > 0 {
+				args = append(args, "tcp_routes", tcpRoutes)
+			}
+			s.log.Info("established", args...)
 		}
 	}
+	s.logRouteChange(why)
 	s.syncRelayAvailability(now)
 	if d.Probe != nil {
 		s.sendPathProbe(*d.Probe)

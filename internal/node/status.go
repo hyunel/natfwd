@@ -1,9 +1,11 @@
 package node
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
+	"github.com/hyunel/natfwd/internal/p2p"
 	"github.com/hyunel/natfwd/internal/wire"
 )
 
@@ -66,6 +68,36 @@ func (n *Node) formatPathEndpoint(path wire.PathKey) string {
 		}
 	}
 	return b.String()
+}
+
+func (n *Node) formatPathRoute(path wire.PathKey) string {
+	if path.Transport == wire.TransportRelay {
+		return "relay:" + n.formatPathEndpoint(path)
+	}
+	if path.Local.IsValid() {
+		local := path.Local.String()
+		if path.Iface != "" {
+			local += "@" + path.Iface
+		}
+		return path.Transport.String() + ":" + local + "->" + path.Remote.String()
+	}
+	return path.String()
+}
+
+func (n *Node) formatPlanRoutes(entries []p2p.PlanEntry) []string {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]string, len(entries))
+	showMeta := len(entries) > 1
+	for i, e := range entries {
+		r := n.formatPathRoute(e.Key)
+		if showMeta || e.Weight > 1 {
+			r = fmt.Sprintf("%s(p%d,w%d)", r, e.Priority, e.Weight)
+		}
+		out[i] = r
+	}
+	return out
 }
 
 func (n *Node) Snapshot() Status {

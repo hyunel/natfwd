@@ -117,7 +117,9 @@ type Session struct {
 	providers []tunnel.Route
 	peerWants []wire.Forward
 
-	tracker *p2p.Tracker
+	tracker       *p2p.Tracker
+	lastRoutePlan *p2p.Plan
+	lastRouteSig  string
 	pipe    *tunnel.Pipe
 	bench   *benchEndpoint
 }
@@ -436,6 +438,8 @@ func (s *Session) close() {
 		s.node.mux.tcp.reset(s)
 	}
 	s.tracker.ClearActive()
+	s.lastRoutePlan = nil
+	s.lastRouteSig = ""
 	s.setState(StateIdle)
 	s.hadDirect = false
 	s.pipe.Close()
@@ -447,6 +451,8 @@ func (s *Session) resetAttempt(now time.Time) {
 		s.node.mux.tcp.reset(s)
 	}
 	s.tracker.Reset()
+	s.lastRoutePlan = nil
+	s.lastRouteSig = ""
 	s.rebuildPathRules()
 	s.pipe.ResetDedup()
 	s.pipe.ResetStreams()
@@ -490,6 +496,7 @@ func (s *Session) fail(now time.Time, reason string) {
 		s.node.mux.tcp.reset(s)
 	}
 	s.tracker.ClearActive()
+	s.logRouteChange(reason)
 	s.setFailure(reason)
 	s.failedAt = now
 	s.setState(StateFailed)
@@ -592,6 +599,8 @@ func (s *Session) tickEstablished(now time.Time) {
 				s.fail(now, err.Error())
 			}
 		}
+	} else {
+		s.logRouteChange("path maintenance")
 	}
 }
 
